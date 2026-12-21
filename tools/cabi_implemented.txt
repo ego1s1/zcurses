@@ -1,0 +1,20 @@
+# C ABI symbols with real implementations, one per line. '#' starts a comment.
+# tools/gen_cabi.py excludes these from the generated stub table and
+# tools/symbol_diff.py counts them from this manifest intersected with the
+# library's actual exports. The modules providing them are in cabi_modules.txt.
+initscr
+endwin
+newterm
+delscreen
+set_term
+isendwin
+cbreak
+nocbreak
+raw
+noraw
+echo
+noecho
+nl
+nonl
+halfdelay
+baudrate
