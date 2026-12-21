@@ -90,9 +90,7 @@ fn stubUnsigned() callconv(.c) c_uint {
 
 // One @export per stub symbol. tools/symbol_diff.py reads this table.
 comptime {
-    // int: 341 symbols
-    @export(&stubInt, .{ .name = "COLOR_PAIR" });
-    @export(&stubInt, .{ .name = "PAIR_NUMBER" });
+    // int: 313 symbols
     @export(&stubInt, .{ .name = "add_wch" });
     @export(&stubInt, .{ .name = "add_wchnstr" });
     @export(&stubInt, .{ .name = "add_wchstr" });
@@ -103,15 +101,7 @@ comptime {
     @export(&stubInt, .{ .name = "addnwstr" });
     @export(&stubInt, .{ .name = "addstr" });
     @export(&stubInt, .{ .name = "addwstr" });
-    @export(&stubInt, .{ .name = "alloc_pair" });
     @export(&stubInt, .{ .name = "assume_default_colors" });
-    @export(&stubInt, .{ .name = "attr_get" });
-    @export(&stubInt, .{ .name = "attr_off" });
-    @export(&stubInt, .{ .name = "attr_on" });
-    @export(&stubInt, .{ .name = "attr_set" });
-    @export(&stubInt, .{ .name = "attroff" });
-    @export(&stubInt, .{ .name = "attron" });
-    @export(&stubInt, .{ .name = "attrset" });
     @export(&stubInt, .{ .name = "beep" });
     @export(&stubInt, .{ .name = "bkgd" });
     @export(&stubInt, .{ .name = "bkgrnd" });
@@ -124,7 +114,6 @@ comptime {
     @export(&stubInt, .{ .name = "clearok" });
     @export(&stubInt, .{ .name = "clrtobot" });
     @export(&stubInt, .{ .name = "clrtoeol" });
-    @export(&stubInt, .{ .name = "color_content" });
     @export(&stubInt, .{ .name = "color_set" });
     @export(&stubInt, .{ .name = "copywin" });
     @export(&stubInt, .{ .name = "curs_set" });
@@ -143,10 +132,8 @@ comptime {
     @export(&stubInt, .{ .name = "extended_color_content" });
     @export(&stubInt, .{ .name = "extended_pair_content" });
     @export(&stubInt, .{ .name = "extended_slk_color" });
-    @export(&stubInt, .{ .name = "find_pair" });
     @export(&stubInt, .{ .name = "flash" });
     @export(&stubInt, .{ .name = "flushinp" });
-    @export(&stubInt, .{ .name = "free_pair" });
     @export(&stubInt, .{ .name = "get_escdelay" });
     @export(&stubInt, .{ .name = "get_wch" });
     @export(&stubInt, .{ .name = "get_wstr" });
@@ -175,10 +162,8 @@ comptime {
     @export(&stubInt, .{ .name = "in_wchstr" });
     @export(&stubInt, .{ .name = "inchnstr" });
     @export(&stubInt, .{ .name = "inchstr" });
-    @export(&stubInt, .{ .name = "init_color" });
     @export(&stubInt, .{ .name = "init_extended_color" });
     @export(&stubInt, .{ .name = "init_extended_pair" });
-    @export(&stubInt, .{ .name = "init_pair" });
     @export(&stubInt, .{ .name = "innstr" });
     @export(&stubInt, .{ .name = "innwstr" });
     @export(&stubInt, .{ .name = "ins_nwstr" });
@@ -287,7 +272,6 @@ comptime {
     @export(&stubInt, .{ .name = "notimeout" });
     @export(&stubInt, .{ .name = "overlay" });
     @export(&stubInt, .{ .name = "overwrite" });
-    @export(&stubInt, .{ .name = "pair_content" });
     @export(&stubInt, .{ .name = "pecho_wchar" });
     @export(&stubInt, .{ .name = "pechochar" });
     @export(&stubInt, .{ .name = "pnoutrefresh" });
@@ -331,9 +315,6 @@ comptime {
     @export(&stubInt, .{ .name = "slk_set" });
     @export(&stubInt, .{ .name = "slk_touch" });
     @export(&stubInt, .{ .name = "slk_wset" });
-    @export(&stubInt, .{ .name = "standend" });
-    @export(&stubInt, .{ .name = "standout" });
-    @export(&stubInt, .{ .name = "start_color" });
     @export(&stubInt, .{ .name = "syncok" });
     @export(&stubInt, .{ .name = "tigetflag" });
     @export(&stubInt, .{ .name = "tigetnum" });
@@ -369,13 +350,6 @@ comptime {
     @export(&stubInt, .{ .name = "waddnwstr" });
     @export(&stubInt, .{ .name = "waddstr" });
     @export(&stubInt, .{ .name = "waddwstr" });
-    @export(&stubInt, .{ .name = "wattr_get" });
-    @export(&stubInt, .{ .name = "wattr_off" });
-    @export(&stubInt, .{ .name = "wattr_on" });
-    @export(&stubInt, .{ .name = "wattr_set" });
-    @export(&stubInt, .{ .name = "wattroff" });
-    @export(&stubInt, .{ .name = "wattron" });
-    @export(&stubInt, .{ .name = "wattrset" });
     @export(&stubInt, .{ .name = "wbkgd" });
     @export(&stubInt, .{ .name = "wbkgrnd" });
     @export(&stubInt, .{ .name = "wborder" });
@@ -427,14 +401,10 @@ comptime {
     @export(&stubInt, .{ .name = "wscanw" });
     @export(&stubInt, .{ .name = "wscrl" });
     @export(&stubInt, .{ .name = "wsetscrreg" });
-    @export(&stubInt, .{ .name = "wstandend" });
-    @export(&stubInt, .{ .name = "wstandout" });
     @export(&stubInt, .{ .name = "wtouchln" });
     @export(&stubInt, .{ .name = "wvline" });
     @export(&stubInt, .{ .name = "wvline_set" });
-    // bool: 23 symbols
-    @export(&stubBool, .{ .name = "can_change_color" });
-    @export(&stubBool, .{ .name = "has_colors" });
+    // bool: 21 symbols
     @export(&stubBool, .{ .name = "has_ic" });
     @export(&stubBool, .{ .name = "has_il" });
     @export(&stubBool, .{ .name = "has_mouse" });
@@ -526,6 +496,7 @@ comptime {
 comptime {
     if (builtin.link_libc or builtin.os.tag.isDarwin()) {
         _ = @import("cabi/lifecycle.zig");
+        _ = @import("cabi/color.zig");
     }
 }
 
