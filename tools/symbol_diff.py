@@ -8,6 +8,11 @@ src/cabi.zig are reported as STUBS, never as implementations, so the summary
 cannot pass stubs off as real work. The implemented count is the manifest in
 tools/cabi_implemented.txt intersected with the symbols actually exported.
 
+nm prints C symbols of a Mach-O image with one extra leading underscore
+(__nc_access for the C name _nc_access); ELF names carry no prefix. The
+baseline file is stored as plain C names, so exactly one prefix is removed
+from Mach-O output and none from ELF output, whatever the host platform is.
+
 Exit status:
     0  every exported symbol is in the baseline (and every stub is exported)
     1  unexpected symbols, a stub that is missing from the library, or
@@ -35,21 +40,53 @@ EXPORT_RE = re.compile(r'@export\(&\w+, \.\{ \.name = "([^"]+)" \}\);')
 # nm prints the Mach-O C symbol marker as one extra leading underscore.
 MACHO_PREFIX = "_"
 
+# Mach-O magics: 32- and 64-bit in both byte orders, plus universal binaries.
+MACHO_MAGICS = frozenset({
+    b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca",
+})
+
+
+def is_macho(path):
+    """True when the file starts with a Mach-O magic."""
+    with open(path, "rb") as image:
+        return image.read(4) in MACHO_MAGICS
+
 
 def normalize(name, strip_underscore):
+    """Return the plain C name, dropping exactly one Mach-O prefix if present.
+
+    The same function is applied to every name source. Only nm output from a
+    Mach-O image is stripped: the baseline, the stub table and the implemented
+    manifest already hold plain C names, and stripping those would turn
+    _nc_visbuf into nc_visbuf and make it mismatch on macOS.
+    """
     if strip_underscore and name.startswith(MACHO_PREFIX):
         return name[len(MACHO_PREFIX):]
     return name
 
 
-def nm_functions(lib, strip_underscore):
-    """Return the set of externally visible function (T) symbols."""
-    out = subprocess.check_output(["nm", "-g", str(lib)], text=True)
+def nm_output(args):
+    """Run nm and return its stdout; a format nm cannot read yields nothing."""
+    return subprocess.run(["nm", *args], capture_output=True, text=True).stdout
+
+
+def parse_nm(out, strip_underscore):
     symbols = set()
     for line in out.splitlines():
         fields = line.split()
         if len(fields) == 3 and fields[1] == "T":
             symbols.add(normalize(fields[2], strip_underscore))
+    return symbols
+
+
+def nm_functions(lib, strip_underscore):
+    """Return the set of externally visible function (T) symbols."""
+    symbols = parse_nm(nm_output(["-g", str(lib)]), strip_underscore)
+    if not symbols and not strip_underscore:
+        # A stripped ELF keeps only .dynsym, which nm lists with -D.
+        symbols = parse_nm(nm_output(["-g", "-D", str(lib)]), strip_underscore)
     return symbols
 
 
@@ -92,7 +129,7 @@ def main():
                         help="fail when the baseline has symbols the shim does not export")
     args = parser.parse_args()
 
-    strip_underscore = sys.platform == "darwin"
+    strip_underscore = is_macho(args.lib)
     baseline = load_baseline(args.baseline)
     exported = nm_functions(args.lib, strip_underscore)
     stub_names, duplicate_stubs = load_stubs(args.cabi)
