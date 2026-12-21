@@ -12,16 +12,16 @@
 //! in the caller, the previous attribute word lives in a caller-owned `State`,
 //! and `set_attributes` is expanded by an injected `ExpandFn`. Capability
 //! strings are written whole through the writer, so tputs-style padding stays
-//! with the caller's writer implementation. The file imports only `std`, so it
-//! restates the curses.h attribute constants that `src/core/attr.zig` defines
-//! for the wired build.
+//! with the caller's writer implementation. Attribute constants come from
+//! `src/core/attr.zig`.
 
 const std = @import("std");
+const attr = @import("../core/attr.zig");
 
 /// Packed character, attribute flags and color pair word (C `chtype`).
-pub const chtype = u32;
+pub const chtype = attr.chtype;
 /// Attribute word stored on windows (C `attr_t`, same width as `chtype`).
-pub const attr_t = u32;
+pub const attr_t = attr.attr_t;
 
 /// Output-write failures, or a `set_attributes` cap with no expander.
 pub const Error = std.Io.Writer.Error || error{MissingExpander};
@@ -34,26 +34,27 @@ fn bits(mask: chtype, shift: u5) chtype {
     return mask << (shift + attr_shift);
 }
 
-/// Attribute bits from include/curses.h.in (`NCURSES_ATTR_SHIFT` = 8).
-const A_NORMAL: chtype = 0;
-const A_ATTRIBUTES: chtype = bits(~@as(chtype, 0), 0);
-const A_COLOR: chtype = bits((@as(chtype, 1) << 8) - 1, 0);
-const A_STANDOUT: chtype = bits(1, 8);
-const A_UNDERLINE: chtype = bits(1, 9);
-const A_REVERSE: chtype = bits(1, 10);
-const A_BLINK: chtype = bits(1, 11);
-const A_DIM: chtype = bits(1, 12);
-const A_BOLD: chtype = bits(1, 13);
-const A_ALTCHARSET: chtype = bits(1, 14);
-const A_INVIS: chtype = bits(1, 15);
-const A_PROTECT: chtype = bits(1, 16);
-const A_HORIZONTAL: chtype = bits(1, 17);
-const A_LEFT: chtype = bits(1, 18);
-const A_LOW: chtype = bits(1, 19);
-const A_RIGHT: chtype = bits(1, 20);
-const A_TOP: chtype = bits(1, 21);
-const A_VERTICAL: chtype = bits(1, 22);
-const A_ITALIC: chtype = bits(1, 23);
+/// Attribute bits from include/curses.h.in (`NCURSES_ATTR_SHIFT` = 8), as
+/// defined once in src/core/attr.zig.
+const A_NORMAL: chtype = attr.A_NORMAL;
+const A_ATTRIBUTES: chtype = attr.A_ATTRIBUTES;
+const A_COLOR: chtype = attr.A_COLOR;
+const A_STANDOUT: chtype = attr.A_STANDOUT;
+const A_UNDERLINE: chtype = attr.A_UNDERLINE;
+const A_REVERSE: chtype = attr.A_REVERSE;
+const A_BLINK: chtype = attr.A_BLINK;
+const A_DIM: chtype = attr.A_DIM;
+const A_BOLD: chtype = attr.A_BOLD;
+const A_ALTCHARSET: chtype = attr.A_ALTCHARSET;
+const A_INVIS: chtype = attr.A_INVIS;
+const A_PROTECT: chtype = attr.A_PROTECT;
+const A_HORIZONTAL: chtype = attr.A_HORIZONTAL;
+const A_LEFT: chtype = attr.A_LEFT;
+const A_LOW: chtype = attr.A_LOW;
+const A_RIGHT: chtype = attr.A_RIGHT;
+const A_TOP: chtype = attr.A_TOP;
+const A_VERTICAL: chtype = attr.A_VERTICAL;
+const A_ITALIC: chtype = attr.A_ITALIC;
 
 /// C `ALL_BUT_COLOR`: every attribute bit except the color pair field.
 const all_but_color: chtype = ~A_COLOR;

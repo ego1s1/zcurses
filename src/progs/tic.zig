@@ -460,6 +460,46 @@ fn tmpPath(allocator: Allocator, tmp: *testing.TmpDir) ![]u8 {
     return std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
 }
 
+/// Collect a tree as case-folded relative paths to file bytes. The master
+/// source contains alias pairs that differ only in case (2621a and 2621A),
+/// so on a case-insensitive filesystem the surviving filename case for a
+/// folded path depends on alias write order. Comparing folded paths keeps
+/// the byte identity check while ignoring that unstable case.
+fn collectTree(allocator: Allocator, io: std.Io, root: []const u8) !std.StringHashMap([]u8) {
+    var map = std.StringHashMap([]u8).init(allocator);
+    errdefer map.deinit();
+    var stack = std.ArrayList([]u8).empty;
+    defer stack.deinit(allocator);
+    try stack.append(allocator, try allocator.dupe(u8, root));
+    while (stack.pop()) |dir_path| {
+        defer allocator.free(dir_path);
+        var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| {
+            const child = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_path, entry.name });
+            switch (entry.kind) {
+                .directory => try stack.append(allocator, child),
+                .file => {
+                    const bytes = try dir.readFileAlloc(io, entry.name, allocator, .unlimited);
+                    const rel = child[root.len + 1 ..];
+                    const folded = try allocator.dupe(u8, rel);
+                    for (folded) |*c| c.* = std.ascii.toLower(c.*);
+                    allocator.free(child);
+                    const existing = map.get(folded);
+                    if (existing) |prev| {
+                        if (!std.mem.eql(u8, prev, bytes)) return error.TreeMismatch;
+                    } else {
+                        try map.put(folded, bytes);
+                    }
+                },
+                else => allocator.free(child),
+            }
+        }
+    }
+    return map;
+}
+
 test "strict checks reject malformed entries" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -618,14 +658,23 @@ test "terminfo.src compiles to the reference tic tree" {
     defer allocator.free(ref_run.stderr);
     try testing.expect(ref_run.term.success());
 
-    const diff = try std.process.run(allocator, testing.io, .{
-        .argv = &.{ "diff", "-r", ref_out, our_out },
-        .stdout_limit = .limited(4 << 20),
-    });
-    defer allocator.free(diff.stdout);
-    defer allocator.free(diff.stderr);
-    if (!diff.term.success()) {
-        std.debug.print("recursive diff:\n{s}\n", .{diff.stdout});
-        return error.TestUnexpectedResult;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var ref_tree = collectTree(arena.allocator(), testing.io, ref_out) catch |err| {
+        return err;
+    };
+    defer ref_tree.deinit();
+    var our_tree = collectTree(arena.allocator(), testing.io, our_out) catch |err| {
+        return err;
+    };
+    defer our_tree.deinit();
+    try testing.expectEqual(ref_tree.count(), our_tree.count());
+    var entries = ref_tree.iterator();
+    while (entries.next()) |entry| {
+        const ours = our_tree.get(entry.key_ptr.*) orelse return error.TestUnexpectedResult;
+        if (!std.mem.eql(u8, entry.value_ptr.*, ours)) {
+            std.debug.print("tree mismatch at {s}\n", .{entry.key_ptr.*});
+            return error.TestUnexpectedResult;
+        }
     }
 }
