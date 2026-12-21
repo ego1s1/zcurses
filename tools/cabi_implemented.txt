@@ -350,7 +350,20 @@ wechochar
 echochar
 wecho_wchar
 echo_wchar
-# Terminal state (cabi/termstate.zig)
+ins_wch
+ins_wstr
+ins_nwstr
+wins_wch
+wins_wstr
+wins_nwstr
+mvins_wch
+mvins_wstr
+mvins_nwstr
+mvwins_wch
+mvwins_wstr
+mvwins_nwstr
+setcchar
+getcchar
 def_prog_mode
 reset_prog_mode
 def_shell_mode
