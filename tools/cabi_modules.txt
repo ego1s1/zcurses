@@ -1,0 +1,4 @@
+# Zig modules that provide real C ABI implementations, one per line.
+# Paths are relative to src/. tools/gen_cabi.py imports each one in a comptime
+# block in src/cabi.zig so its `export fn` symbols are analyzed and linked.
+cabi/lifecycle.zig

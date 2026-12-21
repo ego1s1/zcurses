@@ -5,7 +5,8 @@ The baseline is a snapshot of the function symbols exported by the system
 Homebrew libncursesw (see tools/baseline/). The shim's exports are read from
 `nm -g` on the built dynamic library. Symbols declared in the stub table of
 src/cabi.zig are reported as STUBS, never as implementations, so the summary
-cannot pass stubs off as real work.
+cannot pass stubs off as real work. The implemented count is the manifest in
+tools/cabi_implemented.txt intersected with the symbols actually exported.
 
 Exit status:
     0  every exported symbol is in the baseline (and every stub is exported)
@@ -27,6 +28,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_BASELINE = ROOT / "tools" / "baseline" / "libncursesw6-homebrew-macos-arm64.txt"
 DEFAULT_CABI = ROOT / "src" / "cabi.zig"
+DEFAULT_IMPLEMENTED = ROOT / "tools" / "cabi_implemented.txt"
 
 EXPORT_RE = re.compile(r'@export\(&\w+, \.\{ \.name = "([^"]+)" \}\);')
 
@@ -65,12 +67,25 @@ def load_stubs(path):
     return names, duplicates
 
 
+def load_manifest(path):
+    """Return the entries of a one-per-line manifest, dropping '#' comments."""
+    if not path.exists():
+        return set()
+    return {
+        line.split("#", 1)[0].strip()
+        for line in path.read_text().splitlines()
+        if line.split("#", 1)[0].strip()
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lib", required=True, type=pathlib.Path,
                         help="built dynamic library to inspect")
     parser.add_argument("--baseline", type=pathlib.Path, default=DEFAULT_BASELINE)
     parser.add_argument("--cabi", type=pathlib.Path, default=DEFAULT_CABI)
+    parser.add_argument("--implemented", type=pathlib.Path, default=DEFAULT_IMPLEMENTED,
+                        help="manifest of symbols with real implementations")
     parser.add_argument("--list", choices=["none", "stubs", "missing", "unexpected", "all"],
                         default="stubs", help="symbol lists to print (default: stubs)")
     parser.add_argument("--strict-missing", action="store_true",
@@ -82,12 +97,13 @@ def main():
     exported = nm_functions(args.lib, strip_underscore)
     stub_names, duplicate_stubs = load_stubs(args.cabi)
     stubs = set(stub_names)
+    implemented_manifest = load_manifest(args.implemented)
 
     missing = baseline - exported
     unexpected = exported - baseline
     stub_exported = stubs & exported
     stub_not_exported = stubs - exported
-    implemented = exported - stubs
+    implemented = implemented_manifest & exported
 
     failures = []
     if unexpected:
@@ -126,7 +142,10 @@ def main():
         for failure in failures:
             print(f"  - {failure}")
         return 1
-    print(f"\nresult             : PASS ({len(stub_exported)} stubs, 0 unexpected symbols)")
+    print(
+        f"\nresult             : PASS "
+        f"({len(stub_exported)} stubs, {len(implemented)} implemented, 0 unexpected symbols)"
+    )
     return 0
 
 
