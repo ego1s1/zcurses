@@ -1,0 +1,22 @@
+# Function symbols exported by the system libpanelw, used as the panel symbol-diff baseline.
+# Captured from Homebrew ncurses 6.6.20251230 on macOS arm64:
+#   nm -g /opt/homebrew/opt/ncurses/lib/libpanelw.6.dylib | awk '$2 == "T" { print $3 }' | sed 's/^_//' | sort -u
+# 18 entries. Regenerate with tools/capture-baseline.sh.
+bottom_panel
+ceiling_panel
+del_panel
+ground_panel
+hide_panel
+move_panel
+new_panel
+panel_above
+panel_below
+panel_hidden
+panel_userptr
+panel_window
+replace_panel
+set_panel_userptr
+show_panel
+top_panel
+update_panels
+update_panels_sp
