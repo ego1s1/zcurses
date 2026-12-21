@@ -10,6 +10,7 @@
 const std = @import("std");
 const fifo = @import("fifo.zig");
 const getstr = @import("getstr.zig");
+const mouse = @import("mouse.zig");
 const options = @import("options.zig");
 const tries = @import("tries.zig");
 const screen = @import("../core/screen.zig");
@@ -169,6 +170,10 @@ pub const Input = struct {
     /// C check_sigwinch hook: a pending terminal resize becomes KEY_RESIZE.
     /// Leave unset to watch only the SIGWINCH flag.
     resize: ?Resize = null,
+    /// Mouse reporting state. When set and its mask enables reporting, the
+    /// X10 and SGR 1006 reports for its injected mode are decoded from the
+    /// unified queue and KEY_MOUSE is returned with the event queued.
+    mouse: ?*mouse.MouseState = null,
 };
 
 /// A source failure, an exhausted source or an expired wait.
@@ -204,6 +209,16 @@ pub fn wgetch(input: *Input) GetchError!i32 {
     }
 
     runRefresh(input);
+
+    // C _nc_mouse_inline: the kmous prefix is matched by the key trie and
+    // the mouse code reads the rest of the report. With the unified queue
+    // the report bytes are already in the FIFO, so mouse.zig decodes them
+    // from there and wgetch only returns KEY_MOUSE with the event queued.
+    if (input.mouse) |state| {
+        if (state.isReporting()) {
+            if (try mouseKey(input, state)) |key| return finish(input, key);
+        }
+    }
 
     // C kgetch runs when win->_use_keypad is set; otherwise the plain byte
     // path below applies. The merged WINDOW has no keypad flag and SCREEN has
@@ -328,6 +343,142 @@ fn consumePeeked(ring: *fifo.Fifo) void {
         ring.clear();
     } else {
         ring.head = ring.peek;
+    }
+}
+
+/// One mouse report attempt: bytes pulled from the FIFO so a failed attempt
+/// can put them back.
+const MouseAttempt = struct {
+    input: *Input,
+    consumed: [64]u8 = undefined,
+    len: usize = 0,
+
+    fn record(self: *MouseAttempt, byte: u8) void {
+        self.consumed[self.len] = byte;
+        self.len += 1;
+    }
+
+    /// Put every byte back, leaving them uninterpreted for the normal paths.
+    fn restoreRaw(self: *MouseAttempt) void {
+        self.restore(0);
+        self.input.fifo.peek = self.input.fifo.head;
+    }
+
+    /// Put every byte but the first back, marked interpreted so wgetch
+    /// returns them as plain bytes instead of retrying the key trie.
+    fn restoreCooked(self: *MouseAttempt) void {
+        self.restore(1);
+    }
+
+    fn restore(self: *MouseAttempt, keep: usize) void {
+        var i = self.len;
+        while (i > keep) {
+            i -= 1;
+            std.debug.assert(self.input.fifo.ungetch(self.consumed[i]));
+        }
+    }
+};
+
+/// The next byte of a mouse report.
+const Next = union(enum) {
+    byte: u8,
+    resize,
+    end,
+};
+
+/// Next byte from the unified queue: pull it from the FIFO, or read the
+/// source after the key-sequence wait when the FIFO is empty. The wait is
+/// ESCDELAY, or forever with notimeout, as in the keypad walk.
+fn nextByte(input: *Input) GetchError!Next {
+    if (input.fifo.head < 0) {
+        const timeout: i32 = if (options.isNotimeout(input.window)) -1 else input.escdelay;
+        switch (try waitSource(input, timeout)) {
+            .resize => return .resize,
+            .ready => |ready| if (!ready) return .end,
+        }
+        const byte = input.source.readByte() catch |err| return err;
+        const value = byte orelse return .end;
+        std.debug.assert(input.fifo.push(value));
+    }
+    return .{ .byte = input.fifo.pull().? };
+}
+
+/// Read a mouse report from the head of the unified queue. Returns KEY_MOUSE
+/// once the report is queued, the first byte of an unusable report so it is
+/// delivered as a plain byte, or null when the input is not a mouse report
+/// and the normal paths should handle it.
+fn mouseKey(input: *Input, state: *mouse.MouseState) GetchError!?i32 {
+    // A full ring keeps C's full-marker tail, which rejects ungetch: skip
+    // mouse decoding rather than lose the ability to put bytes back.
+    if (input.fifo.tail < 0) return null;
+
+    if (input.fifo.head < 0) {
+        if (try waitBeforeRead(input)) |key| return key;
+        const ch = try readByte(input);
+        if (ch == tries.KEY_RESIZE) return ch;
+        std.debug.assert(input.fifo.push(@intCast(ch)));
+    }
+
+    var attempt = MouseAttempt{ .input = input };
+    errdefer attempt.restoreRaw();
+
+    // The report prefix: ESC [ M for X10, ESC [ < for SGR 1006.
+    while (attempt.len < 3) {
+        switch (try nextByte(input)) {
+            .resize => {
+                attempt.restoreRaw();
+                return tries.KEY_RESIZE;
+            },
+            .end => {
+                if (attempt.len == 0) return null;
+                attempt.restoreCooked();
+                return attempt.consumed[0];
+            },
+            .byte => |byte| {
+                attempt.record(byte);
+                const expected: u8 = switch (attempt.len) {
+                    1 => '\x1b',
+                    2 => '[',
+                    else => switch (state.decoder.mode) {
+                        .x10 => 'M',
+                        .sgr1006 => '<',
+                    },
+                };
+                if (byte != expected) {
+                    attempt.restoreRaw();
+                    return null;
+                }
+            },
+        }
+    }
+
+    state.decoder.reset();
+    while (true) {
+        switch (try nextByte(input)) {
+            .resize => {
+                attempt.restoreRaw();
+                return tries.KEY_RESIZE;
+            },
+            .end => {
+                attempt.restoreCooked();
+                return attempt.consumed[0];
+            },
+            .byte => |byte| {
+                if (attempt.len == attempt.consumed.len) {
+                    attempt.restoreCooked();
+                    return attempt.consumed[0];
+                }
+                attempt.record(byte);
+                switch (state.feed(byte)) {
+                    .need_more => {},
+                    .event => return tries.KEY_MOUSE,
+                    .invalid => {
+                        attempt.restoreCooked();
+                        return attempt.consumed[0];
+                    },
+                }
+            },
+        }
     }
 }
 
@@ -946,4 +1097,148 @@ test "an interrupted read with a pending resize returns KEY_RESIZE" {
     try std.testing.expectEqual(tries.KEY_RESIZE, try wgetch(&input));
     try std.testing.expect(!sigwinch.isPending());
     try std.testing.expectError(error.ReadFailed, wgetch(&input));
+}
+
+/// An Input with mouse reporting over a scripted source.
+fn mouseInput(sp: *Screen, ring: *fifo.Fifo, script: *Script, state: *mouse.MouseState) Input {
+    return .{
+        .screen = sp,
+        .fifo = ring,
+        .source = script.source(),
+        .window = sp.stdscr.?,
+        .mouse = state,
+    };
+}
+
+test "wgetch decodes an X10 mouse report to KEY_MOUSE and queues the event" {
+    const sp = try testScreen();
+    defer screen.delscreen(sp);
+    sp.raw = true;
+
+    var state = mouse.MouseState.init(.x10);
+    _ = state.mousemask(mouse.ALL_MOUSE_EVENTS);
+
+    // ESC [ M Cb Cx Cy: button 1 press at one-based (10, 5).
+    var script = Script{ .bytes = "\x1b[M\x20\x2a\x25" };
+    var ring = fifo.Fifo{};
+    var input = mouseInput(sp, &ring, &script, &state);
+
+    try std.testing.expectEqual(tries.KEY_MOUSE, try wgetch(&input));
+    const event = state.getmouse().?;
+    try std.testing.expectEqual(@as(i32, 9), event.x);
+    try std.testing.expectEqual(@as(i32, 4), event.y);
+    try std.testing.expectEqual(mouse.BUTTON1_PRESSED, event.bstate);
+    try std.testing.expectEqual(@as(?mouse.MouseEvent, null), state.getmouse());
+}
+
+test "wgetch decodes an SGR mouse press and release" {
+    const sp = try testScreen();
+    defer screen.delscreen(sp);
+    sp.raw = true;
+
+    var state = mouse.MouseState.init(.sgr1006);
+    _ = state.mousemask(mouse.ALL_MOUSE_EVENTS);
+
+    var script = Script{ .bytes = "\x1b[<0;10;5M\x1b[<0;10;5m" };
+    var ring = fifo.Fifo{};
+    var input = mouseInput(sp, &ring, &script, &state);
+
+    try std.testing.expectEqual(tries.KEY_MOUSE, try wgetch(&input));
+    const press = state.getmouse().?;
+    try std.testing.expectEqual(@as(i32, 9), press.x);
+    try std.testing.expectEqual(@as(i32, 4), press.y);
+    try std.testing.expectEqual(mouse.BUTTON1_PRESSED, press.bstate);
+
+    try std.testing.expectEqual(tries.KEY_MOUSE, try wgetch(&input));
+    const release = state.getmouse().?;
+    try std.testing.expectEqual(@as(i32, 9), release.x);
+    try std.testing.expectEqual(@as(i32, 4), release.y);
+    try std.testing.expectEqual(mouse.BUTTON1_RELEASED, release.bstate);
+}
+
+test "an invalid mouse report falls back to byte delivery" {
+    const sp = try testScreen();
+    defer screen.delscreen(sp);
+    sp.raw = true;
+
+    var trie = try tries.Trie.init(std.testing.allocator);
+    defer trie.deinit();
+    // The trie knows the SGR prefix, so a raw replay would become KEY_MOUSE.
+    try std.testing.expect(try trie.insert("\x1b[<", tries.KEY_MOUSE));
+
+    var state = mouse.MouseState.init(.sgr1006);
+    _ = state.mousemask(mouse.ALL_MOUSE_EVENTS);
+
+    // ':' is not a parameter separator: the SGR parser rejects the report.
+    var script = Script{ .bytes = "\x1b[<0:1M" };
+    var ring = fifo.Fifo{};
+    var input = keypadInput(sp, &ring, &script, &trie);
+    input.mouse = &state;
+
+    // The prefix is consumed and the report rejected: ESC comes back as a
+    // plain byte...
+    try std.testing.expectEqual(@as(i32, 27), try wgetch(&input));
+    // ...and the rest is delivered as bytes, never as KEY_MOUSE.
+    for ("[<0:1M") |ch| {
+        try std.testing.expectEqual(@as(i32, ch), try wgetch(&input));
+    }
+    try std.testing.expectError(error.EndOfStream, wgetch(&input));
+    try std.testing.expectEqual(@as(?mouse.MouseEvent, null), state.getmouse());
+}
+
+test "an incomplete mouse report at end of input falls back to bytes" {
+    const sp = try testScreen();
+    defer screen.delscreen(sp);
+    sp.raw = true;
+
+    var state = mouse.MouseState.init(.sgr1006);
+    _ = state.mousemask(mouse.ALL_MOUSE_EVENTS);
+
+    var script = Script{ .bytes = "\x1b[<0" };
+    var ring = fifo.Fifo{};
+    var input = mouseInput(sp, &ring, &script, &state);
+
+    try std.testing.expectEqual(@as(i32, 27), try wgetch(&input));
+    for ("[<0") |ch| {
+        try std.testing.expectEqual(@as(i32, ch), try wgetch(&input));
+    }
+    try std.testing.expectError(error.EndOfStream, wgetch(&input));
+}
+
+test "mouse reporting leaves keypad sequences alone" {
+    const sp = try testScreen();
+    defer screen.delscreen(sp);
+    sp.raw = true;
+
+    var trie = try tries.Trie.init(std.testing.allocator);
+    defer trie.deinit();
+    try std.testing.expect(try trie.insert("\x1b[A", tries.KEY_UP));
+
+    var state = mouse.MouseState.init(.x10);
+    _ = state.mousemask(mouse.ALL_MOUSE_EVENTS);
+
+    // The three bytes look like a mouse prefix until the final byte is not
+    // M or <: the bytes go back untouched and the trie decodes the arrow.
+    var script = Script{ .bytes = "\x1b[A" };
+    var ring = fifo.Fifo{};
+    var input = keypadInput(sp, &ring, &script, &trie);
+    input.mouse = &state;
+
+    try std.testing.expectEqual(tries.KEY_UP, try wgetch(&input));
+}
+
+test "mouse reporting passes plain bytes through" {
+    const sp = try testScreen();
+    defer screen.delscreen(sp);
+    sp.raw = true;
+
+    var state = mouse.MouseState.init(.x10);
+    _ = state.mousemask(mouse.ALL_MOUSE_EVENTS);
+
+    var script = Script{ .bytes = "a" };
+    var ring = fifo.Fifo{};
+    var input = mouseInput(sp, &ring, &script, &state);
+
+    try std.testing.expectEqual(@as(i32, 'a'), try wgetch(&input));
+    try std.testing.expectError(error.EndOfStream, wgetch(&input));
 }
