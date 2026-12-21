@@ -88,6 +88,14 @@ pub const panel = @import("panel.zig");
 pub const menu = @import("menu.zig");
 pub const form = @import("form.zig");
 pub const form_fields = @import("form/fields.zig");
+pub const form_types = .{
+    .enum_type = @import("form/types_enum.zig"),
+    .regexp = @import("form/types_regex.zig"),
+};
+pub const form_driver = .{
+    .narrow = @import("form/driver.zig"),
+    .wide = @import("form/driver_w.zig"),
+};
 
 pub const gen = .{
     .fallback = @import("gen/fallback.zig"),
@@ -191,6 +199,13 @@ test "wave 9 modules are reachable from the root" {
     std.testing.refAllDecls(progs.infocmp);
     std.testing.refAllDecls(progs.dump_entry);
     std.testing.refAllDecls(progs.capnames);
+}
+
+test "wave 10 modules are reachable from the root" {
+    std.testing.refAllDecls(form_types.enum_type);
+    std.testing.refAllDecls(form_types.regexp);
+    std.testing.refAllDecls(form_driver.narrow);
+    std.testing.refAllDecls(form_driver.wide);
 }
 
 test "build options are exported" {
