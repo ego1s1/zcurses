@@ -5,22 +5,29 @@
 //! caller-supplied `std.Io.Writer`; cursor motion uses the merged `mvcur`, and
 //! attribute transitions use the merged `vidattr`.
 //!
-//! This slice carries no erase/insert/delete/repeat optimizations (`ech`,
-//! `rep`, `ich`, `dch`): `emitRange` writes every cell through `putChar`. The
-//! wide-character output path (combining characters, display width, ACS
-//! translation) is PR-035, so a cell is written as the UTF-8 encoding of its
-//! first wide character, or a space when that does not encode.
+//! `emitRange` can shorten long runs with `erase_chars` (`ech`) and
+//! `repeat_char` (`rep`) when the injected costs say the run is cheaper than
+//! writing it cell by cell. Insert/delete character output lives in
+//! `insdel_char.zig`. The wide-character output path (combining characters,
+//! display width, ACS translation) is PR-035, so a cell is written as the
+//! UTF-8 encoding of its first wide character, or a space when that does not
+//! encode.
 
 const std = @import("std");
 const attr = @import("../core/attr.zig");
 const cell = @import("../core/cell.zig");
 const line = @import("../core/line.zig");
 const mb = @import("../core/mb.zig");
+const tparm = @import("../tinfo/tparm.zig");
 const tputs = @import("../tinfo/tputs.zig");
+const cost = @import("cost.zig");
 const mvcur = @import("mvcur.zig");
 const vidattr = @import("vidattr.zig");
 
-pub const Error = std.Io.Writer.Error || mvcur.MoveError || vidattr.Error;
+pub const Error = std.Io.Writer.Error || mvcur.MoveError || vidattr.Error || tparm.FormatError;
+
+/// Largest expanded capability `putCapParams` writes.
+const max_cap_expansion = 512;
 
 /// C `CharEq`: same attribute word, same color pair and the same wide
 /// characters.
@@ -55,6 +62,18 @@ pub fn canClearWith(ch: cell.NCURSES_CH_T) bool {
         ch.ext_color == 0;
 }
 
+/// Erase/repeat output capabilities and their normalized costs.
+pub const RangeCaps = struct {
+    /// erase_chars (ech).
+    erase_chars: ?[]const u8 = null,
+    /// repeat_char (rep).
+    repeat_char: ?[]const u8 = null,
+    /// Normalized cost of erase_chars (C `_ech_cost`).
+    ech_cost: u32 = cost.infinite,
+    /// Normalized cost of repeat_char (C `_rep_cost`).
+    rep_cost: u32 = cost.infinite,
+};
+
 /// One screen update's output state: the caller's writer, the physical cursor
 /// as far as it can be tracked, and the capabilities used to move and paint.
 pub const Emitter = struct {
@@ -71,6 +90,8 @@ pub const Emitter = struct {
     attr_hooks: vidattr.Hooks = .{},
     /// Options for capability strings written through `tputs`.
     cap_options: tputs.Options = .{},
+    /// Erase/repeat capabilities and costs for `emitRange`.
+    range_caps: RangeCaps = .{},
     /// The terminal wraps at the right margin (auto_right_margin).
     auto_right_margin: bool = true,
 
@@ -95,6 +116,19 @@ pub const Emitter = struct {
         try tputs.tputs(self.writer, cap, options);
     }
 
+    /// C `tputs(TIPARM_n(cap, ...))`: expand a parameterized capability with
+    /// `tparm`, then write it through `tputs` so padding is interpreted.
+    pub fn putCapParams(self: *Emitter, cap: []const u8, params: []const i32) Error!void {
+        std.debug.assert(params.len <= tparm.max_params);
+
+        var values: [tparm.max_params]tparm.Value = @splat(.{ .number = 0 });
+        for (params, 0..) |param, i| values[i] = .{ .number = param };
+        var buffer: [max_cap_expansion]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        try tparm.expand(&writer, cap, values[0..params.len]);
+        try self.putCap(writer.buffered(), 1);
+    }
+
     /// C `UpdateAttrs`: switch the terminal to the cell's attributes.
     pub fn updateAttrs(self: *Emitter, ch: cell.NCURSES_CH_T) Error!void {
         try vidattr.vidputs(
@@ -115,10 +149,71 @@ pub const Emitter = struct {
         self.advance();
     }
 
-    /// C `EmitRange` without the `ech`/`rep` optimization: every cell in the
-    /// span is written with `putChar`.
-    pub fn emitRange(self: *Emitter, text: []const cell.NCURSES_CH_T) Error!void {
-        for (text) |ch| try self.putChar(ch);
+    /// C `EmitRange`: write `text`, but shorten long runs with `erase_chars`
+    /// for clearable blanks and `repeat_char` for repeatable characters when
+    /// the injected costs say the run is cheaper than writing every cell.
+    ///
+    /// Returns true when the cursor is left inside the span (C rc 1), which
+    /// happens when an erase ends the interval: `ech` does not move the
+    /// cursor, and there is no following cell to move it for.
+    pub fn emitRange(self: *Emitter, text: []const cell.NCURSES_CH_T) Error!bool {
+        const caps = self.range_caps;
+        if (caps.erase_chars == null and caps.repeat_char == null) {
+            for (text) |ch| try self.putChar(ch);
+            return false;
+        }
+
+        var rest = text;
+        while (rest.len > 0) {
+            // Cells that do not start a run go out one by one.
+            while (rest.len > 1 and !charEqual(rest[0], rest[1])) {
+                try self.putChar(rest[0]);
+                rest = rest[1..];
+            }
+            const head = rest[0];
+            if (rest.len == 1) {
+                try self.putChar(head);
+                return false;
+            }
+
+            var run: usize = 2;
+            while (run < rest.len and charEqual(rest[run], head)) run += 1;
+
+            if (caps.erase_chars != null and
+                run > caps.ech_cost +| self.move_costs.cup and
+                canClearWith(head))
+            {
+                // _cup_ch_cost is an upper bound on moving past the erased
+                // area, as the C comment notes.
+                try self.updateAttrs(head);
+                try self.putCapParams(caps.erase_chars.?, &.{@intCast(run)});
+                if (run < rest.len) {
+                    try self.goTo(self.cursor.row, self.cursor.col + @as(i32, @intCast(run)));
+                } else {
+                    return true;
+                }
+            } else if (caps.repeat_char != null and
+                run > caps.rep_cost and
+                repeatable(head))
+            {
+                // A repeat that would reach the right margin is split so the
+                // last cell goes through the normal wrap handling.
+                const wrap_possible = self.cursor.isKnown() and
+                    self.cursor.col + @as(i32, @intCast(run)) >= self.cols;
+                const rep_count = if (wrap_possible) run - 1 else run;
+                try self.updateAttrs(head);
+                try self.putCapParams(caps.repeat_char.?, &.{
+                    @intCast(head.chars[0]),
+                    @intCast(rep_count),
+                });
+                for (0..rep_count) |_| self.advance();
+                if (wrap_possible) try self.putChar(head);
+            } else {
+                for (rest[0..run]) |ch| try self.putChar(ch);
+            }
+            rest = rest[run..];
+        }
+        return false;
     }
 
     /// C `PutRange`: emit `new[first..last]` over `old`, skipping runs of
@@ -143,18 +238,17 @@ pub const Emitter = struct {
                     same += 1;
                 } else {
                     if (same > skip_cost) {
-                        try self.emitRange(new[first .. j - same]);
+                        _ = try self.emitRange(new[first .. j - same]);
                         first = j;
                         try self.goTo(@intCast(row), @intCast(first));
                     }
                     same = 0;
                 }
             }
-            try self.emitRange(new[first .. j - same]);
-            return same != 0;
+            const rc = try self.emitRange(new[first .. j - same]);
+            return if (same == 0) rc else true;
         }
-        try self.emitRange(new[first .. last + 1]);
-        return false;
+        return self.emitRange(new[first .. last + 1]);
     }
 
     /// C `_inline_cost`: a run of identical cells is skipped when it is longer
@@ -193,6 +287,12 @@ fn charBytes(ch: cell.NCURSES_CH_T, buffer: []u8) []const u8 {
     if (wc == 0) return " ";
     const len = mb.wctomb(buffer, wc) catch return " ";
     return buffer[0..len];
+}
+
+/// repeat_char repeats one printable ASCII character. Wide and non-ASCII
+/// cells wait for the wide output path (PR-035).
+fn repeatable(ch: cell.NCURSES_CH_T) bool {
+    return ch.chars[0] >= ' ' and ch.chars[0] < 0x7f and ch.chars[1] == 0;
 }
 
 const testing = std.testing;
@@ -329,4 +429,69 @@ test "a wrap advances the tracked row unless it is the bottom line" {
     // The corner keeps reporting the corner.
     try testing.expectEqual(@as(i32, 2), em.cursor.row);
     try testing.expectEqual(@as(i32, 1), em.cursor.col);
+}
+
+test "emitRange erases a long blank run with ech" {
+    var buffer: [64]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    var em = testEmitter(&writer, 2, 8);
+    em.cursor = mvcur.CursorState.at(0, 0);
+    em.move_costs.cup = 1;
+    em.range_caps = .{ .erase_chars = "<ECH>", .ech_cost = 1 };
+
+    const blanks: [8]cell.NCURSES_CH_T = @splat(line.blankCell());
+    const rc = try em.emitRange(&blanks);
+
+    // The run (8) beats ech cost plus cup cost (1 + 1); ech does not move
+    // the cursor, so the interval ends with it.
+    try testing.expect(rc);
+    try testing.expectEqualStrings("<ECH>", writer.buffered());
+    try testing.expectEqual(@as(i32, 0), em.cursor.col);
+}
+
+test "emitRange repeats a long run with rep" {
+    var buffer: [64]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    var em = testEmitter(&writer, 2, 8);
+    em.cursor = mvcur.CursorState.at(0, 0);
+    em.range_caps = .{ .repeat_char = "<REP>", .rep_cost = 1 };
+
+    var run: [6]cell.NCURSES_CH_T = @splat(line.blankCell());
+    for (&run) |*ch| ch.chars[0] = 'x';
+    const rc = try em.emitRange(&run);
+
+    try testing.expect(!rc);
+    try testing.expectEqualStrings("<REP>", writer.buffered());
+    try testing.expectEqual(@as(i32, 6), em.cursor.col);
+}
+
+test "emitRange splits rep at the right margin" {
+    var buffer: [64]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    var em = testEmitter(&writer, 2, 8);
+    em.cursor = mvcur.CursorState.at(0, 0);
+    em.range_caps = .{ .repeat_char = "<REP>", .rep_cost = 1 };
+
+    var run: [8]cell.NCURSES_CH_T = @splat(line.blankCell());
+    for (&run) |*ch| ch.chars[0] = 'x';
+    _ = try em.emitRange(&run);
+
+    // The repeat stops one short of the margin, then the last cell wraps.
+    try testing.expectEqualStrings("<REP>x", writer.buffered());
+    try testing.expectEqual(@as(i32, 1), em.cursor.row);
+    try testing.expectEqual(@as(i32, 0), em.cursor.col);
+}
+
+test "emitRange writes a run that does not beat the rep cost" {
+    var buffer: [64]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    var em = testEmitter(&writer, 2, 8);
+    em.cursor = mvcur.CursorState.at(0, 0);
+    em.range_caps = .{ .repeat_char = "<REP>", .rep_cost = 6 };
+
+    var run: [6]cell.NCURSES_CH_T = @splat(line.blankCell());
+    for (&run) |*ch| ch.chars[0] = 'x';
+    _ = try em.emitRange(&run);
+
+    try testing.expectEqualStrings("xxxxxx", writer.buffered());
 }
