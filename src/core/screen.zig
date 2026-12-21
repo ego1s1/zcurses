@@ -1,5 +1,6 @@
 //! SCREEN registry for ncurses: owns a per-screen allocator, an intrusive
-//! list of WINDOWs and the curscr, newscr and stdscr slots.
+//! list of WINDOWs, the curscr, newscr and stdscr slots, and the terminal
+//! session state the lifecycle layer fills in.
 //! Mirrors the SCREEN window list and teardown in curses.priv.h and
 //! lib_set_term.c / lib_newterm.c. No globals: every entry point takes an
 //! explicit allocator.
@@ -9,6 +10,7 @@ const attr = @import("attr.zig");
 const cell = @import("cell.zig");
 const line = @import("line.zig");
 const window = @import("window.zig");
+const termtype = @import("../tinfo/termtype.zig");
 
 /// C delwin failures: the window is not registered on this screen, or it is
 /// still the parent of a live subwindow.
@@ -31,6 +33,22 @@ pub const Screen = struct {
     cbreak: bool = false,
     echo: bool = true,
     nl: bool = true,
+
+    /// Compiled terminfo entry bytes the `termtype` borrows from. Owned by
+    /// `allocator`; empty when the screen has no terminal.
+    terminfo_bytes: []const u8 = &.{},
+    /// Parsed terminal capabilities, borrowing from `terminfo_bytes` or from
+    /// static fallback data.
+    termtype: ?termtype.Termtype = null,
+    /// Descriptors the session reads input from and writes output to.
+    input_fd: std.posix.fd_t = std.posix.STDIN_FILENO,
+    output_fd: std.posix.fd_t = std.posix.STDOUT_FILENO,
+    /// Terminal modes captured at setup; endwin writes them back.
+    saved_termios: ?std.c.termios = null,
+    /// The alternate screen was entered and has not been left yet.
+    alt_screen_active: bool = false,
+    /// endwin has detached the screen from the terminal.
+    exited: bool = false,
 
     /// Allocate a blank window on this screen and link it into the registry.
     pub fn newWindow(
@@ -195,8 +213,14 @@ pub fn newterm(allocator: std.mem.Allocator, lines: usize, columns: usize) !*Scr
 }
 
 /// Tear down a screen leaf first: repeatedly free a window that is not the
-/// parent of any remaining window, then free the screen itself.
+/// parent of any remaining window, then free the screen itself. The terminfo
+/// entry is dropped before its bytes so no slice outlives the storage.
 pub fn delscreen(sp: *Screen) void {
+    sp.termtype = null;
+    if (sp.terminfo_bytes.len != 0) {
+        sp.allocator.free(sp.terminfo_bytes);
+        sp.terminfo_bytes = &.{};
+    }
     while (sp.windows) |head| {
         var victim: ?*window.Window = null;
         var it: ?*window.Window = head;
@@ -292,6 +316,14 @@ test "delscreen frees all windows leaf first with zero leaks" {
     try std.testing.expectEqual(@as(usize, 6), count);
 
     // testing.allocator fails this test if any row, cell buffer or window leaks.
+    delscreen(sp);
+}
+
+test "delscreen frees the terminfo entry it owns" {
+    const sp = try newterm(std.testing.allocator, 2, 2);
+    sp.terminfo_bytes = try std.testing.allocator.dupe(u8, "compiled entry");
+    sp.termtype = .{ .names = sp.terminfo_bytes };
+    // The testing allocator fails this test if the entry bytes leak.
     delscreen(sp);
 }
 
