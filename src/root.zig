@@ -20,6 +20,7 @@ pub const core = .{
     .trace = @import("core/trace.zig"),
     .visbuf = @import("core/visbuf.zig"),
     .scrfile = @import("core/scrfile.zig"),
+    .lifecycle = @import("core/lifecycle.zig"),
 };
 
 pub const input = .{
@@ -28,6 +29,7 @@ pub const input = .{
     .getstr = @import("input/getstr.zig"),
     .options = @import("input/options.zig"),
     .tries = @import("input/tries.zig"),
+    .mouse = @import("input/mouse.zig"),
 };
 
 pub const tty = .{
@@ -206,6 +208,11 @@ test "wave 10 modules are reachable from the root" {
     std.testing.refAllDecls(form_types.regexp);
     std.testing.refAllDecls(form_driver.narrow);
     std.testing.refAllDecls(form_driver.wide);
+}
+
+test "wave 11 modules are reachable from the root" {
+    std.testing.refAllDecls(input.mouse);
+    std.testing.refAllDecls(core.lifecycle);
 }
 
 test "build options are exported" {
