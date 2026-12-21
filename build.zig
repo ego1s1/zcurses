@@ -80,6 +80,48 @@ pub fn build(b: *std.Build) void {
     }
     b.installArtifact(dynamic_lib);
 
+    // The panel C API lives in its own library, as in ncurses: libpanelw over
+    // the merged panel implementation, linked against libncursesw for the
+    // WINDOW layer it refreshes through. Panel symbols are never part of
+    // libncursesw.
+    const panel_mod = b.createModule(.{
+        .root_source_file = b.path("src/cabi/panel.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "zcurses", .module = mod },
+        },
+    });
+    panel_mod.addOptions("build_options", build_options);
+    panel_mod.addAnonymousImport("caps_table", .{
+        .root_source_file = caps_zig,
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const panel_static_lib = b.addLibrary(.{
+        .name = "panelw",
+        .linkage = .static,
+        .root_module = panel_mod,
+        .version = version,
+    });
+    b.installArtifact(panel_static_lib);
+
+    const panel_dynamic_lib = b.addLibrary(.{
+        .name = "panelw",
+        .linkage = .dynamic,
+        .root_module = panel_mod,
+        .version = version,
+    });
+    // Resolve wnoutrefresh and the WINDOW layer at run time from the
+    // ncursesw library this one extends, never by copying it in.
+    panel_dynamic_lib.root_module.linkLibrary(dynamic_lib);
+    if (target.result.os.tag == .macos) {
+        panel_dynamic_lib.install_name = "@rpath/libpanelw.6.dylib";
+    }
+    b.installArtifact(panel_dynamic_lib);
+
     // Public headers: term.h is generated above, the rest are vendored from
     // the C ncurses 6.4 build so applications compile against the same API.
     for ([_][]const u8{ "curses.h", "ncurses_dll.h", "unctrl.h" }) |header| {
@@ -203,6 +245,21 @@ pub fn build(b: *std.Build) void {
     diff_quiet.addArg("--list");
     diff_quiet.addArg("none");
 
+    // Panel library gate: its own baseline, and no stub table because panel
+    // symbols are implemented in libpanelw, not in the ncursesw shim.
+    const panel_diff = addSymbolDiff(b, panel_dynamic_lib);
+    panel_diff.addArg("--baseline");
+    panel_diff.addFileArg(b.path("tools/baseline/libpanelw6-homebrew-macos-arm64.txt"));
+    panel_diff.addArg("--no-stubs");
+    diff_step.dependOn(&panel_diff.step);
+
+    const panel_diff_quiet = addSymbolDiff(b, panel_dynamic_lib);
+    panel_diff_quiet.addArg("--baseline");
+    panel_diff_quiet.addFileArg(b.path("tools/baseline/libpanelw6-homebrew-macos-arm64.txt"));
+    panel_diff_quiet.addArg("--no-stubs");
+    panel_diff_quiet.addArg("--list");
+    panel_diff_quiet.addArg("none");
+
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
@@ -210,6 +267,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_harness_tests.step);
     test_step.dependOn(&run_caps_gen_tests.step);
     test_step.dependOn(&diff_quiet.step);
+    test_step.dependOn(&panel_diff_quiet.step);
 }
 
 fn addSymbolDiff(b: *std.Build, lib: *std.Build.Step.Compile) *std.Build.Step.Run {

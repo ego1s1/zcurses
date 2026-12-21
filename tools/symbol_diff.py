@@ -123,6 +123,8 @@ def main():
     parser.add_argument("--cabi", type=pathlib.Path, default=DEFAULT_CABI)
     parser.add_argument("--implemented", type=pathlib.Path, default=DEFAULT_IMPLEMENTED,
                         help="manifest of symbols with real implementations")
+    parser.add_argument("--no-stubs", action="store_true",
+                        help="skip stub and implemented counting (for libraries without a stub table)")
     parser.add_argument("--list", choices=["none", "stubs", "missing", "unexpected", "all"],
                         default="stubs", help="symbol lists to print (default: stubs)")
     parser.add_argument("--strict-missing", action="store_true",
@@ -132,9 +134,9 @@ def main():
     strip_underscore = is_macho(args.lib)
     baseline = load_baseline(args.baseline)
     exported = nm_functions(args.lib, strip_underscore)
-    stub_names, duplicate_stubs = load_stubs(args.cabi)
+    stub_names, duplicate_stubs = ([], []) if args.no_stubs else load_stubs(args.cabi)
     stubs = set(stub_names)
-    implemented_manifest = load_manifest(args.implemented)
+    implemented_manifest = set() if args.no_stubs else load_manifest(args.implemented)
 
     missing = baseline - exported
     unexpected = exported - baseline
@@ -154,14 +156,17 @@ def main():
 
     print(f"symbol diff        : {args.lib}")
     print(f"baseline           : {len(baseline)} functions ({args.baseline})")
-    print(f"exported by zcurses: {len(exported)}")
-    print(f"  stubs            : {len(stub_exported)}")
-    print(f"  implemented      : {len(implemented)}")
+    if args.no_stubs:
+        print(f"exported           : {len(exported)}")
+    else:
+        print(f"exported by zcurses: {len(exported)}")
+        print(f"  stubs            : {len(stub_exported)}")
+        print(f"  implemented      : {len(implemented)}")
     print(f"missing            : {len(missing)}")
     print(f"unexpected         : {len(unexpected)}")
 
     lists = {args.list} if args.list != "all" else {"stubs", "missing", "unexpected"}
-    if "stubs" in lists:
+    if "stubs" in lists and not args.no_stubs:
         print("\nstub symbols (declared in src/cabi.zig, not implemented):")
         for name in sorted(stub_exported):
             print(f"  stub {name}")
@@ -179,10 +184,13 @@ def main():
         for failure in failures:
             print(f"  - {failure}")
         return 1
-    print(
-        f"\nresult             : PASS "
-        f"({len(stub_exported)} stubs, {len(implemented)} implemented, 0 unexpected symbols)"
-    )
+    if args.no_stubs:
+        print(f"\nresult             : PASS ({len(exported)} exported, 0 unexpected symbols)")
+    else:
+        print(
+            f"\nresult             : PASS "
+            f"({len(stub_exported)} stubs, {len(implemented)} implemented, 0 unexpected symbols)"
+        )
     return 0
 
 
