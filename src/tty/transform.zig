@@ -1,11 +1,10 @@
 //! Line transformation for screen updates (`TransformLine`).
 //!
-//! Ports the overwrite, clr_eol and clr_bol paths of `TransformLine` from
-//! ncurses 6.4 `ncurses/tty/tty_update.c` (lines 1304-1640), including the
-//! `ceol_standout_glitch` full-line repaint. Insert/delete character
-//! selection is PR-024: where C would insert or delete characters, this slice
-//! overwrites the changed span and clears the tail instead. The magic-cookie
-//! path is not ported.
+//! Ports the overwrite, clr_eol, clr_bol and insert/delete character paths of
+//! `TransformLine` from ncurses 6.4 `ncurses/tty/tty_update.c` (lines
+//! 1304-1640 and 1714-1825), including the `ceol_standout_glitch` full-line
+//! repaint. Insert and delete output is delegated to `insdel_char.zig`. The
+//! magic-cookie path is not ported.
 //!
 //! `transformLine` only reads the old line; after it returns, the terminal
 //! shows `new_line` for every cell from the first change onward, so the update
@@ -16,6 +15,7 @@ const attr = @import("../core/attr.zig");
 const cell = @import("../core/cell.zig");
 const line = @import("../core/line.zig");
 const cost = @import("cost.zig");
+const insdel_char = @import("insdel_char.zig");
 const mvcur = @import("mvcur.zig");
 const putchar = @import("putchar.zig");
 
@@ -33,10 +33,14 @@ pub const Caps = struct {
     el1_cost: u32 = cost.infinite,
     /// ceol_standout_glitch: clr_eol leaves standout turned on.
     ceol_standout_glitch: bool = false,
-    /// C `_nc_sp_idcok` and `has_ic`, which gate the insert/delete branch.
-    /// They only steer between paths this slice turns into overwrites.
+    /// C `_nc_sp_idcok`: whether the application allows insert/delete.
     idcok: bool = false,
+    /// C `has_ic()`: the terminal has both insert and delete character.
     has_ic: bool = false,
+    /// Insert/delete output capabilities (C `parm_ich` family).
+    insdel_caps: insdel_char.Caps = .{},
+    /// Normalized insert/delete costs (C `InsCharCost`/`DelCharCost`).
+    insdel_costs: insdel_char.Costs = .{},
 };
 
 /// C `TransformLine`: bring `old_line` up to `new_line` on the terminal.
@@ -141,34 +145,62 @@ pub fn transformLine(
             _ = try em.putRange(old_line, new_line, lineno, first_char, n);
         }
     } else {
-        // C would now consider insert/delete character (PR-024). Overwrite
-        // the part that differs and clear what the new line no longer covers.
+        // Insert/delete character selection (C lines 1714-1825).
         const n_last_nonblank = n_last;
         const o_last_nonblank = o_last;
-        var n: i32 = @intCast(n_last);
-        var o: i32 = @intCast(o_last);
-        while (putchar.charEqual(new_line[@intCast(n)], old_line[@intCast(o)])) {
-            n -= 1;
-            o -= 1;
-            if (n < 0 or o < 0) break;
+        var n_scan: i32 = @intCast(n_last);
+        var o_scan: i32 = @intCast(o_last);
+        // Find the last characters that really differ.
+        while (n_scan >= 0 and o_scan >= 0 and
+            putchar.charEqual(new_line[@intCast(n_scan)], old_line[@intCast(o_scan)]))
+        {
+            n_scan -= 1;
+            o_scan -= 1;
         }
 
-        const shared: i32 = @min(o, n);
+        const n: i32 = @min(o_scan, n_scan);
         const first_i: i32 = @intCast(first_char);
-        if (shared >= first_i) {
+        if (n >= first_i) {
             try em.goTo(@intCast(lineno), first_i);
-            _ = try em.putRange(old_line, new_line, lineno, first_char, @intCast(shared));
+            _ = try em.putRange(old_line, new_line, lineno, first_char, @intCast(n));
         }
-        if (o < n) {
-            const m = @max(n_last_nonblank, o_last_nonblank);
+
+        if (o_scan < n_scan) {
+            // The new line has cells the old one lacks: insert or overwrite.
+            //
+            // C 6.4 also short-circuits to PutRange when `nLastChar <
+            // nLastNonblank`. For narrow cells the backward scan always moves
+            // past the last nonblank, so that shortcut makes InsStr
+            // unreachable; the cost comparison decides instead, as it did in
+            // ncurses 5.2 and as PR-024 intends.
+            const m: i32 = @intCast(@max(n_last_nonblank, o_last_nonblank));
             try em.goTo(@intCast(lineno), n + 1);
-            _ = try em.putRange(old_line, new_line, lineno, @intCast(n + 1), m);
-        } else if (o > n) {
-            try em.goTo(@intCast(lineno), n + 1);
-            if (try em.putRange(old_line, new_line, lineno, @intCast(n + 1), n_last_nonblank)) {
-                try em.goTo(@intCast(lineno), @intCast(n_last_nonblank + 1));
+            const insert_cost = insdel_char.insCharCost(caps.insdel_caps, caps.insdel_costs, @intCast(n_scan - o_scan));
+            if (insert_cost > @as(u32, @intCast(m - n))) {
+                _ = try em.putRange(old_line, new_line, lineno, @intCast(n + 1), @intCast(m));
+            } else {
+                const start: usize = @intCast(n + 1);
+                const count: usize = @intCast(n_scan - o_scan);
+                try insdel_char.insertChars(em, caps.insdel_caps, new_line[start .. start + count]);
             }
-            try clearToEol(em, caps, blank, false, old_line);
+        } else if (o_scan > n_scan) {
+            // The old line has cells the new one lacks: delete or clear.
+            try em.goTo(@intCast(lineno), n + 1);
+            const delete_cost = insdel_char.delCharCost(caps.insdel_caps, caps.insdel_costs, @intCast(o_scan - n_scan));
+            // C compares ints here; the tail term can be negative.
+            const tail: i64 = @as(i64, caps.el_cost) +
+                @as(i64, @intCast(n_last_nonblank)) - (@as(i64, n) + 1);
+            if (@as(i64, delete_cost) > tail) {
+                if (try em.putRange(old_line, new_line, lineno, @intCast(n + 1), n_last_nonblank)) {
+                    try em.goTo(@intCast(lineno), @intCast(n_last_nonblank + 1));
+                }
+                try clearToEol(em, caps, blank, false, old_line);
+            } else {
+                // The delete shifts blanks in from the right margin, so their
+                // attributes must match the last cell on the row first.
+                try em.updateAttrs(blank);
+                try insdel_char.deleteChars(em, caps.insdel_caps, @intCast(o_scan - n_scan));
+            }
         }
     }
 }
@@ -304,4 +336,74 @@ test "ceol_standout_glitch repaints the whole line" {
     // Clear the line, then repaint every cell; the short identical run is
     // not worth skipping at the cup cost.
     try testing.expectEqualStrings("<E>a\x1b[1mb\x1b[mc     ", writer.buffered());
+}
+
+test "a mid-line insert uses insert char when the cost model wins" {
+    var buffer: [64]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    var em = testEmitter(&writer);
+
+    const old = cells("abc");
+    const new = cells("aXbc");
+    try transformLine(&em, .{
+        .idcok = true,
+        .has_ic = true,
+        .insdel_caps = .{ .parm_ich = "<IC>" },
+        .insdel_costs = .{ .ich = 2 },
+    }, 0, &old, &new);
+
+    // Move to column 1, insert one cell, then write the new cell there.
+    try testing.expectEqualStrings("\x1b[1;2H<IC>X", writer.buffered());
+}
+
+test "a mid-line delete uses delete char when the cost model wins" {
+    var buffer: [64]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    var em = testEmitter(&writer);
+
+    const old = cells("aXbc");
+    const new = cells("abc");
+    try transformLine(&em, .{
+        .idcok = true,
+        .has_ic = true,
+        .el_cost = 5,
+        .insdel_caps = .{ .parm_dch = "<DC>" },
+        .insdel_costs = .{ .dch = 2 },
+    }, 0, &old, &new);
+
+    try testing.expectEqualStrings("\x1b[1;2H<DC>", writer.buffered());
+}
+
+test "a mid-line insert overwrites when insert char costs more" {
+    var buffer: [64]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    var em = testEmitter(&writer);
+
+    const old = cells("abc");
+    const new = cells("aXbc");
+    try transformLine(&em, .{
+        .idcok = true,
+        .has_ic = true,
+        .insdel_caps = .{ .parm_ich = "<IC>" },
+        .insdel_costs = .{ .ich = 100 },
+    }, 0, &old, &new);
+
+    try testing.expectEqualStrings("\x1b[1;2HXbc", writer.buffered());
+}
+
+test "no insert path when idcok is off" {
+    var buffer: [64]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    var em = testEmitter(&writer);
+
+    const old = cells("abc");
+    const new = cells("aXbc");
+    try transformLine(&em, .{
+        .idcok = false,
+        .has_ic = true,
+        .insdel_caps = .{ .parm_ich = "<IC>" },
+        .insdel_costs = .{ .ich = 2 },
+    }, 0, &old, &new);
+
+    try testing.expectEqualStrings("\x1b[1;2HXbc", writer.buffered());
 }
