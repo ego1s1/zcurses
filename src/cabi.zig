@@ -48,11 +48,6 @@ fn stubBool() callconv(.c) bool {
 fn stubVoid() callconv(.c) void {
 }
 
-/// WINDOW-returning stubs report NULL.
-fn stubWindow() callconv(.c) ?*WINDOW {
-    return null;
-}
-
 /// SCREEN-returning stubs report NULL.
 fn stubScreen() callconv(.c) ?*SCREEN {
     return null;
@@ -63,11 +58,6 @@ fn stubPointer() callconv(.c) ?*anyopaque {
     return null;
 }
 
-/// chtype-returning stubs report ERR.
-fn stubChtype() callconv(.c) chtype {
-    return @bitCast(ERR);
-}
-
 /// attr_t-returning stubs report ERR.
 fn stubAttr() callconv(.c) attr_t {
     return @bitCast(ERR);
@@ -75,155 +65,45 @@ fn stubAttr() callconv(.c) attr_t {
 
 // One @export per stub symbol. tools/symbol_diff.py reads this table.
 comptime {
-    // int: 221 symbols
-    @export(&stubInt, .{ .name = "add_wch" });
-    @export(&stubInt, .{ .name = "add_wchnstr" });
-    @export(&stubInt, .{ .name = "add_wchstr" });
-    @export(&stubInt, .{ .name = "addchnstr" });
-    @export(&stubInt, .{ .name = "addchstr" });
-    @export(&stubInt, .{ .name = "addnwstr" });
-    @export(&stubInt, .{ .name = "addwstr" });
+    // int: 71 symbols
     @export(&stubInt, .{ .name = "assume_default_colors" });
-    @export(&stubInt, .{ .name = "bkgd" });
-    @export(&stubInt, .{ .name = "bkgrnd" });
-    @export(&stubInt, .{ .name = "border" });
-    @export(&stubInt, .{ .name = "border_set" });
-    @export(&stubInt, .{ .name = "box" });
-    @export(&stubInt, .{ .name = "box_set" });
-    @export(&stubInt, .{ .name = "chgat" });
-    @export(&stubInt, .{ .name = "color_set" });
-    @export(&stubInt, .{ .name = "copywin" });
     @export(&stubInt, .{ .name = "curs_set" });
     @export(&stubInt, .{ .name = "def_prog_mode" });
     @export(&stubInt, .{ .name = "def_shell_mode" });
     @export(&stubInt, .{ .name = "deleteln" });
-    @export(&stubInt, .{ .name = "echo_wchar" });
-    @export(&stubInt, .{ .name = "echochar" });
     @export(&stubInt, .{ .name = "erasewchar" });
     @export(&stubInt, .{ .name = "extended_color_content" });
     @export(&stubInt, .{ .name = "extended_pair_content" });
     @export(&stubInt, .{ .name = "extended_slk_color" });
-    @export(&stubInt, .{ .name = "get_wch" });
-    @export(&stubInt, .{ .name = "get_wstr" });
-    @export(&stubInt, .{ .name = "getattrs" });
-    @export(&stubInt, .{ .name = "getbegx" });
-    @export(&stubInt, .{ .name = "getbegy" });
-    @export(&stubInt, .{ .name = "getbkgrnd" });
     @export(&stubInt, .{ .name = "getcchar" });
-    @export(&stubInt, .{ .name = "getcurx" });
-    @export(&stubInt, .{ .name = "getcury" });
-    @export(&stubInt, .{ .name = "getmaxx" });
-    @export(&stubInt, .{ .name = "getmaxy" });
-    @export(&stubInt, .{ .name = "getn_wstr" });
-    @export(&stubInt, .{ .name = "getparx" });
-    @export(&stubInt, .{ .name = "getpary" });
-    @export(&stubInt, .{ .name = "hline" });
-    @export(&stubInt, .{ .name = "hline_set" });
-    @export(&stubInt, .{ .name = "idlok" });
-    @export(&stubInt, .{ .name = "in_wch" });
-    @export(&stubInt, .{ .name = "in_wchnstr" });
-    @export(&stubInt, .{ .name = "in_wchstr" });
-    @export(&stubInt, .{ .name = "inchnstr" });
-    @export(&stubInt, .{ .name = "inchstr" });
     @export(&stubInt, .{ .name = "init_extended_color" });
     @export(&stubInt, .{ .name = "init_extended_pair" });
-    @export(&stubInt, .{ .name = "innstr" });
-    @export(&stubInt, .{ .name = "innwstr" });
     @export(&stubInt, .{ .name = "ins_nwstr" });
     @export(&stubInt, .{ .name = "ins_wch" });
     @export(&stubInt, .{ .name = "ins_wstr" });
     @export(&stubInt, .{ .name = "insertln" });
-    @export(&stubInt, .{ .name = "insnstr" });
-    @export(&stubInt, .{ .name = "insstr" });
-    @export(&stubInt, .{ .name = "instr" });
     @export(&stubInt, .{ .name = "intrflush" });
-    @export(&stubInt, .{ .name = "inwstr" });
     @export(&stubInt, .{ .name = "killwchar" });
     @export(&stubInt, .{ .name = "mcprint" });
-    @export(&stubInt, .{ .name = "mvadd_wch" });
-    @export(&stubInt, .{ .name = "mvadd_wchnstr" });
-    @export(&stubInt, .{ .name = "mvadd_wchstr" });
-    @export(&stubInt, .{ .name = "mvaddchnstr" });
-    @export(&stubInt, .{ .name = "mvaddchstr" });
-    @export(&stubInt, .{ .name = "mvaddnwstr" });
-    @export(&stubInt, .{ .name = "mvaddwstr" });
-    @export(&stubInt, .{ .name = "mvchgat" });
     @export(&stubInt, .{ .name = "mvderwin" });
-    @export(&stubInt, .{ .name = "mvget_wch" });
-    @export(&stubInt, .{ .name = "mvget_wstr" });
     @export(&stubInt, .{ .name = "mvgetch" });
-    @export(&stubInt, .{ .name = "mvgetn_wstr" });
     @export(&stubInt, .{ .name = "mvgetnstr" });
     @export(&stubInt, .{ .name = "mvgetstr" });
-    @export(&stubInt, .{ .name = "mvhline" });
-    @export(&stubInt, .{ .name = "mvhline_set" });
-    @export(&stubInt, .{ .name = "mvin_wch" });
-    @export(&stubInt, .{ .name = "mvin_wchnstr" });
-    @export(&stubInt, .{ .name = "mvin_wchstr" });
-    @export(&stubInt, .{ .name = "mvinchnstr" });
-    @export(&stubInt, .{ .name = "mvinchstr" });
-    @export(&stubInt, .{ .name = "mvinnstr" });
-    @export(&stubInt, .{ .name = "mvinnwstr" });
     @export(&stubInt, .{ .name = "mvins_nwstr" });
     @export(&stubInt, .{ .name = "mvins_wch" });
     @export(&stubInt, .{ .name = "mvins_wstr" });
-    @export(&stubInt, .{ .name = "mvinsnstr" });
-    @export(&stubInt, .{ .name = "mvinsstr" });
-    @export(&stubInt, .{ .name = "mvinstr" });
-    @export(&stubInt, .{ .name = "mvinwstr" });
-    @export(&stubInt, .{ .name = "mvvline" });
-    @export(&stubInt, .{ .name = "mvvline_set" });
-    @export(&stubInt, .{ .name = "mvwadd_wch" });
-    @export(&stubInt, .{ .name = "mvwadd_wchnstr" });
-    @export(&stubInt, .{ .name = "mvwadd_wchstr" });
-    @export(&stubInt, .{ .name = "mvwaddchnstr" });
-    @export(&stubInt, .{ .name = "mvwaddchstr" });
-    @export(&stubInt, .{ .name = "mvwaddnwstr" });
-    @export(&stubInt, .{ .name = "mvwaddwstr" });
-    @export(&stubInt, .{ .name = "mvwchgat" });
-    @export(&stubInt, .{ .name = "mvwget_wch" });
-    @export(&stubInt, .{ .name = "mvwget_wstr" });
     @export(&stubInt, .{ .name = "mvwgetch" });
-    @export(&stubInt, .{ .name = "mvwgetn_wstr" });
     @export(&stubInt, .{ .name = "mvwgetnstr" });
     @export(&stubInt, .{ .name = "mvwgetstr" });
-    @export(&stubInt, .{ .name = "mvwhline" });
-    @export(&stubInt, .{ .name = "mvwhline_set" });
-    @export(&stubInt, .{ .name = "mvwin_wch" });
-    @export(&stubInt, .{ .name = "mvwin_wchnstr" });
-    @export(&stubInt, .{ .name = "mvwin_wchstr" });
-    @export(&stubInt, .{ .name = "mvwinchnstr" });
-    @export(&stubInt, .{ .name = "mvwinchstr" });
-    @export(&stubInt, .{ .name = "mvwinnstr" });
-    @export(&stubInt, .{ .name = "mvwinnwstr" });
     @export(&stubInt, .{ .name = "mvwins_nwstr" });
     @export(&stubInt, .{ .name = "mvwins_wch" });
     @export(&stubInt, .{ .name = "mvwins_wstr" });
-    @export(&stubInt, .{ .name = "mvwinsnstr" });
-    @export(&stubInt, .{ .name = "mvwinsstr" });
-    @export(&stubInt, .{ .name = "mvwinstr" });
-    @export(&stubInt, .{ .name = "mvwinwstr" });
-    @export(&stubInt, .{ .name = "mvwvline" });
-    @export(&stubInt, .{ .name = "mvwvline_set" });
-    @export(&stubInt, .{ .name = "overlay" });
-    @export(&stubInt, .{ .name = "overwrite" });
-    @export(&stubInt, .{ .name = "pecho_wchar" });
-    @export(&stubInt, .{ .name = "pechochar" });
-    @export(&stubInt, .{ .name = "pnoutrefresh" });
-    @export(&stubInt, .{ .name = "prefresh" });
-    @export(&stubInt, .{ .name = "putwin" });
     @export(&stubInt, .{ .name = "redrawwin" });
     @export(&stubInt, .{ .name = "reset_prog_mode" });
     @export(&stubInt, .{ .name = "reset_shell_mode" });
     @export(&stubInt, .{ .name = "resetty" });
-    @export(&stubInt, .{ .name = "resize_term" });
-    @export(&stubInt, .{ .name = "resizeterm" });
     @export(&stubInt, .{ .name = "ripoffline" });
     @export(&stubInt, .{ .name = "savetty" });
-    @export(&stubInt, .{ .name = "scr_dump" });
-    @export(&stubInt, .{ .name = "scr_init" });
-    @export(&stubInt, .{ .name = "scr_restore" });
-    @export(&stubInt, .{ .name = "scr_set" });
     @export(&stubInt, .{ .name = "scrl" });
     @export(&stubInt, .{ .name = "set_tabsize" });
     @export(&stubInt, .{ .name = "setcchar" });
@@ -243,109 +123,36 @@ comptime {
     @export(&stubInt, .{ .name = "slk_set" });
     @export(&stubInt, .{ .name = "slk_touch" });
     @export(&stubInt, .{ .name = "slk_wset" });
-    @export(&stubInt, .{ .name = "syncok" });
     @export(&stubInt, .{ .name = "typeahead" });
-    @export(&stubInt, .{ .name = "unget_wch" });
     @export(&stubInt, .{ .name = "use_default_colors" });
     @export(&stubInt, .{ .name = "use_extended_names" });
     @export(&stubInt, .{ .name = "use_legacy_coding" });
     @export(&stubInt, .{ .name = "use_screen" });
     @export(&stubInt, .{ .name = "use_window" });
-    @export(&stubInt, .{ .name = "vline" });
-    @export(&stubInt, .{ .name = "vline_set" });
-    @export(&stubInt, .{ .name = "wadd_wch" });
-    @export(&stubInt, .{ .name = "wadd_wchnstr" });
-    @export(&stubInt, .{ .name = "wadd_wchstr" });
-    @export(&stubInt, .{ .name = "waddchnstr" });
-    @export(&stubInt, .{ .name = "waddchstr" });
-    @export(&stubInt, .{ .name = "waddnwstr" });
-    @export(&stubInt, .{ .name = "waddwstr" });
-    @export(&stubInt, .{ .name = "wbkgd" });
-    @export(&stubInt, .{ .name = "wbkgrnd" });
-    @export(&stubInt, .{ .name = "wborder" });
-    @export(&stubInt, .{ .name = "wborder_set" });
-    @export(&stubInt, .{ .name = "wchgat" });
-    @export(&stubInt, .{ .name = "wcolor_set" });
     @export(&stubInt, .{ .name = "wdeleteln" });
-    @export(&stubInt, .{ .name = "wecho_wchar" });
-    @export(&stubInt, .{ .name = "wechochar" });
-    @export(&stubInt, .{ .name = "wget_wch" });
-    @export(&stubInt, .{ .name = "wget_wstr" });
-    @export(&stubInt, .{ .name = "wgetbkgrnd" });
     @export(&stubInt, .{ .name = "wgetdelay" });
-    @export(&stubInt, .{ .name = "wgetn_wstr" });
     @export(&stubInt, .{ .name = "wgetscrreg" });
-    @export(&stubInt, .{ .name = "whline" });
-    @export(&stubInt, .{ .name = "whline_set" });
-    @export(&stubInt, .{ .name = "win_wch" });
-    @export(&stubInt, .{ .name = "win_wchnstr" });
-    @export(&stubInt, .{ .name = "win_wchstr" });
-    @export(&stubInt, .{ .name = "winchnstr" });
-    @export(&stubInt, .{ .name = "winchstr" });
-    @export(&stubInt, .{ .name = "winnstr" });
-    @export(&stubInt, .{ .name = "winnwstr" });
     @export(&stubInt, .{ .name = "wins_nwstr" });
     @export(&stubInt, .{ .name = "wins_wch" });
     @export(&stubInt, .{ .name = "wins_wstr" });
     @export(&stubInt, .{ .name = "winsertln" });
-    @export(&stubInt, .{ .name = "winsnstr" });
-    @export(&stubInt, .{ .name = "winsstr" });
-    @export(&stubInt, .{ .name = "winstr" });
-    @export(&stubInt, .{ .name = "winwstr" });
-    @export(&stubInt, .{ .name = "wresize" });
     @export(&stubInt, .{ .name = "wsetscrreg" });
-    @export(&stubInt, .{ .name = "wtouchln" });
-    @export(&stubInt, .{ .name = "wvline" });
-    @export(&stubInt, .{ .name = "wvline_set" });
-    // bool: 14 symbols
-    @export(&stubBool, .{ .name = "is_cleared" });
-    @export(&stubBool, .{ .name = "is_idcok" });
-    @export(&stubBool, .{ .name = "is_idlok" });
-    @export(&stubBool, .{ .name = "is_immedok" });
+    // bool: 1 symbols
     @export(&stubBool, .{ .name = "is_keypad" });
-    @export(&stubBool, .{ .name = "is_leaveok" });
-    @export(&stubBool, .{ .name = "is_linetouched" });
-    @export(&stubBool, .{ .name = "is_nodelay" });
-    @export(&stubBool, .{ .name = "is_notimeout" });
-    @export(&stubBool, .{ .name = "is_pad" });
-    @export(&stubBool, .{ .name = "is_scrollok" });
-    @export(&stubBool, .{ .name = "is_subwin" });
-    @export(&stubBool, .{ .name = "is_syncok" });
-    @export(&stubBool, .{ .name = "is_term_resized" });
-    // void: 17 symbols
-    @export(&stubVoid, .{ .name = "bkgdset" });
-    @export(&stubVoid, .{ .name = "bkgrndset" });
+    // void: 8 symbols
     @export(&stubVoid, .{ .name = "exit_curses" });
     @export(&stubVoid, .{ .name = "filter" });
-    @export(&stubVoid, .{ .name = "idcok" });
-    @export(&stubVoid, .{ .name = "immedok" });
     @export(&stubVoid, .{ .name = "nofilter" });
     @export(&stubVoid, .{ .name = "noqiflush" });
     @export(&stubVoid, .{ .name = "qiflush" });
     @export(&stubVoid, .{ .name = "reset_color_pairs" });
     @export(&stubVoid, .{ .name = "use_env" });
     @export(&stubVoid, .{ .name = "use_tioctl" });
-    @export(&stubVoid, .{ .name = "wbkgdset" });
-    @export(&stubVoid, .{ .name = "wbkgrndset" });
-    @export(&stubVoid, .{ .name = "wcursyncup" });
-    @export(&stubVoid, .{ .name = "wsyncdown" });
-    @export(&stubVoid, .{ .name = "wsyncup" });
-    // window: 4 symbols
-    @export(&stubWindow, .{ .name = "getwin" });
-    @export(&stubWindow, .{ .name = "newpad" });
-    @export(&stubWindow, .{ .name = "subpad" });
-    @export(&stubWindow, .{ .name = "wgetparent" });
     // screen: 1 symbols
     @export(&stubScreen, .{ .name = "new_prescr" });
     // pointer: 2 symbols
     @export(&stubPointer, .{ .name = "slk_label" });
     @export(&stubPointer, .{ .name = "wunctrl" });
-    // chtype: 5 symbols
-    @export(&stubChtype, .{ .name = "getbkgd" });
-    @export(&stubChtype, .{ .name = "inch" });
-    @export(&stubChtype, .{ .name = "mvinch" });
-    @export(&stubChtype, .{ .name = "mvwinch" });
-    @export(&stubChtype, .{ .name = "winch" });
     // attr: 1 symbols
     @export(&stubAttr, .{ .name = "slk_attr" });
 }
@@ -360,6 +167,8 @@ comptime {
         _ = @import("cabi/color.zig");
         _ = @import("cabi/windows.zig");
         _ = @import("cabi/input.zig");
+        _ = @import("cabi/wide.zig");
+        _ = @import("cabi/misc.zig");
         _ = @import("cabi/terminfo.zig");
         _ = @import("cabi/printscan.zig");
     }
@@ -367,11 +176,9 @@ comptime {
 
 test "stub helpers report failure" {
     try std.testing.expectEqual(ERR, stubInt());
-    try std.testing.expectEqual(@as(?*WINDOW, null), stubWindow());
     try std.testing.expectEqual(@as(?*SCREEN, null), stubScreen());
     try std.testing.expectEqual(@as(?*anyopaque, null), stubPointer());
     try std.testing.expectEqual(false, stubBool());
-    try std.testing.expectEqual(@as(chtype, @bitCast(ERR)), stubChtype());
     try std.testing.expectEqual(@as(attr_t, @bitCast(ERR)), stubAttr());
     stubVoid();
 }
