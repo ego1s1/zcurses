@@ -12,3 +12,4 @@ cabi/printscan.zig
 cabi/wideins.zig
 cabi/termstate.zig
 cabi/slk.zig
+cabi/extcolor.zig

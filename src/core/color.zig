@@ -5,9 +5,10 @@
 //! _nc_init_pair, _nc_pair_content, init_color_table) and the `colorpair_t`
 //! entry shape from ncurses/new_pair.h.
 //!
-//! This is a self contained table type: the SCREEN that will own it, default
-//! colors (-1) and the HLS palette variant are integration concerns for a
-//! later PR.
+//! This is a self contained table type: the SCREEN that will own it and the
+//! HLS palette variant are integration concerns for a later PR. Default
+//! colors are supported the way C's NCURSES_EXT_FUNCS build supports them:
+//! -1 is a valid pair color meaning the terminal default.
 
 const std = @import("std");
 const attr = @import("attr.zig");
@@ -26,6 +27,9 @@ pub const COLOR_MAGENTA: color_t = 5;
 pub const COLOR_CYAN: color_t = 6;
 pub const COLOR_WHITE: color_t = 7;
 
+/// C -1: the terminal's default foreground or background. Valid as a pair
+/// color once the extended-function build is in use, as in ncurses.
+pub const default_color: color_t = -1;
 /// Pair 0 foreground seeded by start_color (default_fg without default colors).
 pub const default_fg: color_t = COLOR_WHITE;
 /// Pair 0 background seeded by start_color (default_bg without default colors).
@@ -43,6 +47,35 @@ pub const Color = struct {
     r: color_t = 0,
     g: color_t = 0,
     b: color_t = 0,
+};
+
+/// RGB slots for extended color numbers past NCURSES_COLOR_T, which the
+/// narrow `color_t` cannot address. The color table proper is `ColorTable`;
+/// this is the overflow C keeps for the wide color range.
+pub const ExtendedColorSlots = struct {
+    slots: std.AutoHashMapUnmanaged(u32, Color) = .{},
+
+    pub fn deinit(self: *ExtendedColorSlots, allocator: std.mem.Allocator) void {
+        self.slots.deinit(allocator);
+        self.slots = .{};
+    }
+
+    pub fn set(
+        self: *ExtendedColorSlots,
+        allocator: std.mem.Allocator,
+        index: u32,
+        entry: Color,
+    ) !void {
+        try self.slots.put(allocator, index, entry);
+    }
+
+    pub fn get(self: *const ExtendedColorSlots, index: u32) ?Color {
+        return self.slots.get(index);
+    }
+
+    pub fn clear(self: *ExtendedColorSlots) void {
+        self.slots.clearRetainingCapacity();
+    }
 };
 
 /// The cga_palette from lib_color.c: RGB_ON is 680, leaving headroom for the
@@ -143,12 +176,13 @@ pub const ColorTable = struct {
 
     /// C init_pair: store fg and bg for a pair index inside the reserved table.
     /// Pair 0 is accepted because start_color seeds it and the default-color
-    /// path of the C library permits it; colors must be inside COLORS.
+    /// path of the C library permits it; colors must be inside COLORS, or
+    /// default_color (-1) for the terminal default.
     pub fn initPair(self: *ColorTable, pair: pair_t, f: color_t, b: color_t) ColorError!void {
         if (!self.coloron) return error.NotStarted;
         const index = self.pairIndex(pair) orelse return error.OutOfBounds;
         try self.reservePairs(index);
-        if (!self.validColor(f) or !self.validColor(b)) return error.OutOfBounds;
+        if (!self.validPairColor(f) or !self.validPairColor(b)) return error.OutOfBounds;
         self.pairs[index] = .{ .fg = f, .bg = b };
     }
 
@@ -178,6 +212,13 @@ pub const ColorTable = struct {
     fn validColor(self: *const ColorTable, color: color_t) bool {
         if (color < 0) return false;
         return @as(u32, @intCast(color)) < self.color_count;
+    }
+
+    /// A color in a pair: any valid color number, or -1 for the terminal
+    /// default that C's NCURSES_EXT_FUNCS build permits.
+    fn validPairColor(self: *const ColorTable, color: color_t) bool {
+        if (color == default_color) return true;
+        return self.validColor(color);
     }
 
     fn freePairs(self: *ColorTable) void {
@@ -299,14 +340,37 @@ test "init pair rejects out of bounds colors and pairs" {
 
     try std.testing.expectError(error.OutOfBounds, table.initPair(1, 8, 0));
     try std.testing.expectError(error.OutOfBounds, table.initPair(1, 0, 8));
-    try std.testing.expectError(error.OutOfBounds, table.initPair(1, -1, 0));
-    try std.testing.expectError(error.OutOfBounds, table.initPair(1, 0, -1));
+    try std.testing.expectError(error.OutOfBounds, table.initPair(1, -2, 0));
+    try std.testing.expectError(error.OutOfBounds, table.initPair(1, 0, -2));
     try std.testing.expectError(error.OutOfBounds, table.initPair(-1, 0, 0));
     try std.testing.expectError(error.OutOfBounds, table.initPair(81, 0, 0));
 
     // Rejections leave the table unchanged.
     try std.testing.expectEqual(@as(usize, 32), table.pairs.len);
     try std.testing.expectEqual(ColorPair{}, try table.pairContent(1));
+}
+
+test "default colors round trip through init pair and pair content" {
+    var table = ColorTable.init(std.testing.allocator);
+    defer table.deinit();
+
+    try table.startColor(64, 8);
+
+    // -1 is the terminal default foreground or background.
+    const cases = [_]ColorPair{
+        .{ .fg = default_color, .bg = default_color },
+        .{ .fg = default_color, .bg = COLOR_RED },
+        .{ .fg = COLOR_GREEN, .bg = default_color },
+    };
+    for (cases, 0..) |want, n| {
+        const pair: pair_t = @intCast(n + 1);
+        try table.initPair(pair, want.fg, want.bg);
+        try std.testing.expectEqual(want, try table.pairContent(pair));
+    }
+
+    // Pair 0 accepts the default pair too, as assume_default_colors sets it.
+    try table.initPair(0, default_color, default_color);
+    try std.testing.expectEqual(ColorPair{ .fg = default_color, .bg = default_color }, try table.pairContent(0));
 }
 
 test "pair and color content reject out of bounds before start" {
@@ -369,6 +433,20 @@ test "pair attribute helpers reuse the attr pair field" {
 
     // The cell field is eight bits wide, so higher pair numbers wrap.
     try std.testing.expectEqual(packPair(0), packPair(256));
+}
+
+test "extended color slots keep entries past the narrow range" {
+    var slots = ExtendedColorSlots{};
+    defer slots.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(@as(?Color, null), slots.get(70000));
+    try slots.set(std.testing.allocator, 70000, .{ .r = 100, .g = 200, .b = 300 });
+    try std.testing.expectEqual(Color{ .r = 100, .g = 200, .b = 300 }, slots.get(70000).?);
+    try slots.set(std.testing.allocator, 5, .{ .r = 1, .g = 2, .b = 3 });
+    try std.testing.expectEqual(@as(?Color, null), slots.get(6));
+
+    slots.clear();
+    try std.testing.expectEqual(@as(?Color, null), slots.get(70000));
 }
 
 test "deinit releases both tables" {

@@ -39,15 +39,6 @@ fn stubInt() callconv(.c) c_int {
     return ERR;
 }
 
-/// predicate stubs report FALSE.
-fn stubBool() callconv(.c) bool {
-    return false;
-}
-
-/// void-returning stubs do nothing.
-fn stubVoid() callconv(.c) void {
-}
-
 /// other pointer-returning stubs report NULL.
 fn stubPointer() callconv(.c) ?*anyopaque {
     return null;
@@ -55,35 +46,18 @@ fn stubPointer() callconv(.c) ?*anyopaque {
 
 // One @export per stub symbol. tools/symbol_diff.py reads this table.
 comptime {
-    // int: 24 symbols
-    @export(&stubInt, .{ .name = "assume_default_colors" });
+    // int: 11 symbols
     @export(&stubInt, .{ .name = "deleteln" });
-    @export(&stubInt, .{ .name = "extended_color_content" });
-    @export(&stubInt, .{ .name = "extended_pair_content" });
-    @export(&stubInt, .{ .name = "init_extended_color" });
-    @export(&stubInt, .{ .name = "init_extended_pair" });
     @export(&stubInt, .{ .name = "insertln" });
     @export(&stubInt, .{ .name = "mcprint" });
     @export(&stubInt, .{ .name = "mvderwin" });
-    @export(&stubInt, .{ .name = "mvgetch" });
-    @export(&stubInt, .{ .name = "mvgetnstr" });
-    @export(&stubInt, .{ .name = "mvgetstr" });
-    @export(&stubInt, .{ .name = "mvwgetch" });
-    @export(&stubInt, .{ .name = "mvwgetnstr" });
-    @export(&stubInt, .{ .name = "mvwgetstr" });
     @export(&stubInt, .{ .name = "redrawwin" });
     @export(&stubInt, .{ .name = "ripoffline" });
     @export(&stubInt, .{ .name = "scrl" });
     @export(&stubInt, .{ .name = "set_tabsize" });
-    @export(&stubInt, .{ .name = "use_default_colors" });
     @export(&stubInt, .{ .name = "use_window" });
     @export(&stubInt, .{ .name = "wdeleteln" });
-    @export(&stubInt, .{ .name = "wgetdelay" });
     @export(&stubInt, .{ .name = "winsertln" });
-    // bool: 1 symbols
-    @export(&stubBool, .{ .name = "is_keypad" });
-    // void: 1 symbols
-    @export(&stubVoid, .{ .name = "reset_color_pairs" });
     // pointer: 1 symbols
     @export(&stubPointer, .{ .name = "wunctrl" });
 }
@@ -105,12 +79,11 @@ comptime {
         _ = @import("cabi/wideins.zig");
         _ = @import("cabi/termstate.zig");
         _ = @import("cabi/slk.zig");
+        _ = @import("cabi/extcolor.zig");
     }
 }
 
 test "stub helpers report failure" {
     try std.testing.expectEqual(ERR, stubInt());
     try std.testing.expectEqual(@as(?*anyopaque, null), stubPointer());
-    try std.testing.expectEqual(false, stubBool());
-    stubVoid();
 }

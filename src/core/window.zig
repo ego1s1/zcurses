@@ -65,6 +65,10 @@ pub const Window = struct {
     /// C win->_delay: 0 polls once, negative blocks, positive waits that
     /// many milliseconds. Set by nodelay and wtimeout.
     delay: i32 = -1,
+    /// C win->_use_keypad: process function keys into KEY_ symbols. The input
+    /// shim in src/cabi/input.zig keeps its flag in a process-global context
+    /// today, so nothing mirrors it here yet; is_keypad reports this field.
+    use_keypad: bool = false,
     /// C win->_notimeout: no timeout on function-key sequences.
     notimeout: bool = false,
     /// C win->_bkgd and _bkgrnd: the background cell held by the window.
