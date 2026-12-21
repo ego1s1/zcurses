@@ -17,6 +17,19 @@ pub const core = .{
     .pair_alloc = @import("core/pair_alloc.zig"),
     .cchar = @import("core/cchar.zig"),
     .mb = @import("core/mb.zig"),
+    .trace = @import("core/trace.zig"),
+    .visbuf = @import("core/visbuf.zig"),
+};
+
+pub const tty = .{
+    .termios = @import("tty/termios.zig"),
+    .cost = @import("tty/cost.zig"),
+    .mvcur = @import("tty/mvcur.zig"),
+    .vidattr = @import("tty/vidattr.zig"),
+};
+
+pub const progs = .{
+    .tic = @import("progs/tic.zig"),
 };
 
 pub const base = .{
@@ -82,6 +95,16 @@ test "wave 4 modules are reachable from the root" {
     std.testing.refAllDecls(base.scroll);
     std.testing.refAllDecls(tinfo.tparm);
     std.testing.refAllDecls(tinfo.tputs);
+}
+
+test "wave 5 modules are reachable from the root" {
+    std.testing.refAllDecls(core.trace);
+    std.testing.refAllDecls(core.visbuf);
+    std.testing.refAllDecls(tty.termios);
+    std.testing.refAllDecls(tty.cost);
+    std.testing.refAllDecls(tty.mvcur);
+    std.testing.refAllDecls(tty.vidattr);
+    std.testing.refAllDecls(progs.tic);
 }
 
 test "build options are exported" {
