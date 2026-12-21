@@ -14,6 +14,7 @@ const options = @import("options.zig");
 const tries = @import("tries.zig");
 const screen = @import("../core/screen.zig");
 const window = @import("../core/window.zig");
+const sigwinch = @import("../tty/sigwinch.zig");
 const Screen = screen.Screen;
 
 /// C KEY_MIN: the first function key code.
@@ -124,6 +125,25 @@ pub fn echoKey(sink: EchoSink, ch: i32) void {
     sink.write(byte);
 }
 
+/// A resize hook: `pendingFn` reports whether a resize is waiting (clearing
+/// its own flag), `applyFn` performs the deferred resize work.
+pub const ResizePendingFn = *const fn (ctx: *anyopaque) bool;
+pub const ResizeApplyFn = *const fn (ctx: *anyopaque) void;
+
+pub const Resize = struct {
+    ctx: *anyopaque,
+    pendingFn: ResizePendingFn,
+    applyFn: ResizeApplyFn,
+
+    pub fn pending(self: Resize) bool {
+        return self.pendingFn(self.ctx);
+    }
+
+    pub fn apply(self: Resize) void {
+        self.applyFn(self.ctx);
+    }
+};
+
 /// Everything wgetch needs from its caller: the screen flags, the pushback
 /// FIFO, the byte source, the window delay state and the window callbacks.
 pub const Input = struct {
@@ -146,6 +166,9 @@ pub const Input = struct {
     trie: ?*tries.Trie = null,
     /// C ESCDELAY: milliseconds to wait for the rest of a key sequence.
     escdelay: i32 = ESCDELAY,
+    /// C check_sigwinch hook: a pending terminal resize becomes KEY_RESIZE.
+    /// Leave unset to watch only the SIGWINCH flag.
+    resize: ?Resize = null,
 };
 
 /// A source failure, an exhausted source or an expired wait.
@@ -191,27 +214,69 @@ pub fn wgetch(input: *Input) GetchError!i32 {
 
     if (input.fifo.head < 0) {
         // Queued bytes never wait.
-        try waitBeforeRead(input);
-        const byte = try input.source.readByte() orelse return error.EndOfStream;
+        if (try waitBeforeRead(input)) |key| return finish(input, key);
+        const ch = try readByte(input);
+        if (ch == tries.KEY_RESIZE) return finish(input, ch);
         // An empty ring always has room: head -1 implies tail 0.
-        std.debug.assert(input.fifo.push(byte));
+        std.debug.assert(input.fifo.push(@intCast(ch)));
     }
     const ch: i32 = input.fifo.pull() orelse return error.EndOfStream;
     return finish(input, ch);
 }
 
+/// C check_sigwinch: clear a pending resize and run its deferred work.
+/// Returns true when the caller should return KEY_RESIZE.
+fn checkResize(input: *Input) bool {
+    const flagged = sigwinch.takePending();
+    const hook = input.resize orelse return flagged;
+    const reported = hook.pending();
+    if (!flagged and !reported) return false;
+    hook.apply();
+    return true;
+}
+
+/// A source readiness step: the source's answer, or a pending resize that
+/// interrupted it.
+const WaitResult = union(enum) {
+    ready: bool,
+    resize,
+};
+
+/// Wait on the source, turning a pending SIGWINCH into a resize result.
+/// Without SA_RESTART the wait itself returns EINTR when the signal arrives.
+fn waitSource(input: *Input, timeout_ms: i32) GetchError!WaitResult {
+    const ready = input.source.waitReadable(timeout_ms) catch |err| {
+        if (checkResize(input)) return .resize;
+        return err;
+    };
+    if (checkResize(input)) return .resize;
+    return .{ .ready = ready };
+}
+
 /// The wait before the first byte of a read: the timed branch applies when
-/// notimeout, a window delay or a half-delay tick is set.
-fn waitBeforeRead(input: *Input) GetchError!void {
-    switch (options.waitFor(input.window, input.screen, input.halfdelay)) {
-        .none => {},
-        .forever => {
-            if (!try input.source.waitReadable(-1)) return error.Timeout;
-        },
-        .millis => |millis| {
-            if (!try input.source.waitReadable(millis)) return error.Timeout;
-        },
+/// notimeout, a window delay or a half-delay tick is set. Returns KEY_RESIZE
+/// when a pending resize interrupted the wait.
+fn waitBeforeRead(input: *Input) GetchError!?i32 {
+    const timeout: i32 = switch (options.waitFor(input.window, input.screen, input.halfdelay)) {
+        .none => return null,
+        .forever => -1,
+        .millis => |millis| millis,
+    };
+    switch (try waitSource(input, timeout)) {
+        .resize => return tries.KEY_RESIZE,
+        .ready => |ready| if (!ready) return error.Timeout,
     }
+    return null;
+}
+
+/// Read one byte as 0 to 255, or KEY_RESIZE when the read was interrupted by
+/// a pending resize. C checks _nc_handle_sigwinch whenever the read is ERR.
+fn readByte(input: *Input) GetchError!i32 {
+    const byte = input.source.readByte() catch |err| {
+        if (checkResize(input)) return tries.KEY_RESIZE;
+        return err;
+    } orelse return error.EndOfStream;
+    return byte;
 }
 
 /// C kgetch: walk the bytes from the FIFO and the source through the trie.
@@ -223,16 +288,20 @@ fn keypadKey(input: *Input) GetchError!i32 {
     const trie = input.trie.?;
 
     if (input.fifo.head < 0) {
-        try waitBeforeRead(input);
-        const byte = try input.source.readByte() orelse return error.EndOfStream;
-        std.debug.assert(input.fifo.push(byte));
+        if (try waitBeforeRead(input)) |key| return key;
+        const ch = try readByte(input);
+        if (ch == tries.KEY_RESIZE) return ch;
+        std.debug.assert(input.fifo.push(@intCast(ch)));
     }
 
     var node: u32 = tries.Trie.root;
     while (true) {
         if (!input.fifo.rawKeyInFifo()) {
             const timeout: i32 = if (options.isNotimeout(input.window)) -1 else input.escdelay;
-            if (!try input.source.waitReadable(timeout)) break;
+            switch (try waitSource(input, timeout)) {
+                .resize => return tries.KEY_RESIZE,
+                .ready => |ready| if (!ready) break,
+            }
             const byte = try input.source.readByte() orelse break;
             std.debug.assert(input.fifo.push(byte));
         }
@@ -782,4 +851,99 @@ test "keypad mode keeps the wtimeout wait" {
 
     try std.testing.expectError(error.Timeout, wgetch(&input));
     try std.testing.expectEqual(@as(?i32, 100), script.waited);
+}
+
+/// A resize hook that reports pending once, then applies a counted resize.
+const ResizeHook = struct {
+    pending: bool = true,
+    applied: usize = 0,
+
+    fn pendingFn(ctx: *anyopaque) bool {
+        const self: *ResizeHook = @ptrCast(@alignCast(ctx));
+        const was = self.pending;
+        self.pending = false;
+        return was;
+    }
+
+    fn applyFn(ctx: *anyopaque) void {
+        const self: *ResizeHook = @ptrCast(@alignCast(ctx));
+        self.applied += 1;
+    }
+
+    fn hook(self: *ResizeHook) Resize {
+        return .{ .ctx = self, .pendingFn = pendingFn, .applyFn = applyFn };
+    }
+};
+
+test "a pending resize during a timed wait returns KEY_RESIZE" {
+    const sp = try testScreen();
+    defer screen.delscreen(sp);
+    sp.raw = true;
+
+    var script = Script{ .bytes = "a", .readable = false };
+    var ring = fifo.Fifo{};
+    var resized = ResizeHook{};
+    var input = Input{
+        .screen = sp,
+        .fifo = &ring,
+        .source = script.source(),
+        .window = sp.stdscr.?,
+        .resize = resized.hook(),
+    };
+    options.wtimeout(input.window, 100);
+
+    try std.testing.expectEqual(tries.KEY_RESIZE, try wgetch(&input));
+    try std.testing.expectEqual(@as(usize, 1), resized.applied);
+
+    // The pending flag was cleared: the next call times out normally.
+    try std.testing.expectError(error.Timeout, wgetch(&input));
+    try std.testing.expectEqual(@as(usize, 1), resized.applied);
+    try std.testing.expectEqual(@as(?i32, 100), script.waited);
+}
+
+test "the SIGWINCH flag alone delivers KEY_RESIZE from a blocking wait" {
+    const sp = try testScreen();
+    defer screen.delscreen(sp);
+    sp.raw = true;
+
+    var script = Script{ .bytes = "a", .readable = false };
+    var ring = fifo.Fifo{};
+    var input = Input{ .screen = sp, .fifo = &ring, .source = script.source(), .window = sp.stdscr.? };
+    options.notimeout(input.window, true);
+
+    sigwinch.markPending();
+    try std.testing.expectEqual(tries.KEY_RESIZE, try wgetch(&input));
+    try std.testing.expect(!sigwinch.isPending());
+    try std.testing.expectEqual(@as(?i32, -1), script.waited);
+    try std.testing.expectError(error.Timeout, wgetch(&input));
+}
+
+test "an interrupted read with a pending resize returns KEY_RESIZE" {
+    const sp = try testScreen();
+    defer screen.delscreen(sp);
+    sp.raw = true;
+
+    // The first read plays EINTR after SIGWINCH; later reads just fail.
+    const Interrupted = struct {
+        calls: usize = 0,
+
+        fn read(ctx: *anyopaque) ReadError!?u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            if (self.calls == 1) sigwinch.markPending();
+            return error.ReadFailed;
+        }
+    };
+    var source_state = Interrupted{};
+    var ring = fifo.Fifo{};
+    var input = Input{
+        .screen = sp,
+        .fifo = &ring,
+        .source = .{ .ctx = &source_state, .readByteFn = Interrupted.read },
+        .window = sp.stdscr.?,
+    };
+
+    try std.testing.expectEqual(tries.KEY_RESIZE, try wgetch(&input));
+    try std.testing.expect(!sigwinch.isPending());
+    try std.testing.expectError(error.ReadFailed, wgetch(&input));
 }
