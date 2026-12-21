@@ -50,6 +50,24 @@ pub const Screen = struct {
     /// endwin has detached the screen from the terminal.
     exited: bool = false,
 
+    /// C _filtered: filter() asked for a one-line terminal. Copied from the
+    /// pre-screen settings when the screen is created.
+    filtered: bool = false,
+    /// C _use_env: honor LINES and COLUMNS from the environment.
+    use_env: bool = true,
+    /// C use_tioctl: prefer the kernel's window size over the environment.
+    use_tioctl: bool = false,
+    /// C _legacy_coding: the level recorded by use_legacy_coding().
+    legacy_coding: i32 = 0,
+    /// C _cursor: -1 unknown, otherwise the visibility curs_set() last set.
+    cursor: i32 = -1,
+    /// C _checkfd: the descriptor typeahead() watches for pending input.
+    checkfd: std.posix.fd_t = -1,
+    /// C TERMINAL.Nttyb snapshot kept for reset_prog_mode.
+    prog_tty: ?std.c.termios = null,
+    /// C _saved_tty: the modes savetty() captured for resetty().
+    saved_tty: ?std.c.termios = null,
+
     /// Allocate a blank window on this screen and link it into the registry.
     pub fn newWindow(
         self: *Screen,
