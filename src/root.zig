@@ -14,6 +14,15 @@ pub const core = .{
     .screen = @import("core/screen.zig"),
     .box = @import("core/box.zig"),
     .color = @import("core/color.zig"),
+    .pair_alloc = @import("core/pair_alloc.zig"),
+    .cchar = @import("core/cchar.zig"),
+    .mb = @import("core/mb.zig"),
+};
+
+pub const base = .{
+    .addch = @import("base/addch.zig"),
+    .ops = @import("base/ops.zig"),
+    .scroll = @import("base/scroll.zig"),
 };
 
 pub const tinfo = .{
@@ -24,6 +33,8 @@ pub const tinfo = .{
     .parse = @import("tinfo/parse.zig"),
     .db = @import("tinfo/db.zig"),
     .setup = @import("tinfo/setup.zig"),
+    .tparm = @import("tinfo/tparm.zig"),
+    .tputs = @import("tinfo/tputs.zig"),
 };
 
 pub const gen = .{
@@ -60,6 +71,17 @@ test "wave 3 modules are reachable from the root" {
     std.testing.refAllDecls(tinfo.db);
     std.testing.refAllDecls(tinfo.setup);
     std.testing.refAllDecls(gen.fallback);
+}
+
+test "wave 4 modules are reachable from the root" {
+    std.testing.refAllDecls(core.pair_alloc);
+    std.testing.refAllDecls(core.cchar);
+    std.testing.refAllDecls(core.mb);
+    std.testing.refAllDecls(base.addch);
+    std.testing.refAllDecls(base.ops);
+    std.testing.refAllDecls(base.scroll);
+    std.testing.refAllDecls(tinfo.tparm);
+    std.testing.refAllDecls(tinfo.tputs);
 }
 
 test "build options are exported" {
