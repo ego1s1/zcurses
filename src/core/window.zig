@@ -56,6 +56,10 @@ pub const Window = struct {
     begy: line.NCURSES_SIZE_T = 0,
     begx: line.NCURSES_SIZE_T = 0,
     flags: u16 = 0,
+    /// C win->_regtop: first line of the scrolling region set by wsetscrreg.
+    regtop: line.NCURSES_SIZE_T = 0,
+    /// C win->_regbottom: last line of the scrolling region, inclusive.
+    regbottom: line.NCURSES_SIZE_T = 0,
     /// C win->_scroll: set by scrollok, gates wscrl.
     scroll_ok: bool = false,
     /// C win->_delay: 0 polls once, negative blocks, positive waits that
@@ -276,6 +280,8 @@ pub fn create(
         .begy = begy,
         .begx = begx,
         .flags = flags,
+        .regtop = 0,
+        .regbottom = @intCast(height - 1),
         .ownership = .owned,
         .next = null,
         .prev = null,
@@ -338,6 +344,8 @@ pub fn derwin(
         .begy = @intCast(abs_y),
         .begx = @intCast(abs_x),
         .flags = flags,
+        .regtop = 0,
+        .regbottom = @intCast(rows_count - 1),
         .ownership = .{ .subwindow = .{
             .parent = parent,
             .pary = @intCast(top),

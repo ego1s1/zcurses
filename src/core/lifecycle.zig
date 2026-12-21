@@ -48,6 +48,22 @@ pub fn setCurrentScreen(sp: ?*Screen) void {
     current_screen = sp;
 }
 
+/// C _nc_prescreen: settings that exist before any SCREEN does. filter(),
+/// use_env() and use_tioctl() update them, and setupScreen copies them onto
+/// each new SCREEN.
+pub const Prescreen = struct {
+    filter_mode: bool = false,
+    use_env: bool = true,
+    use_tioctl: bool = false,
+};
+
+var prescreen_settings: Prescreen = .{};
+
+/// The process-wide pre-screen settings, as C's _nc_prescreen struct.
+pub fn prescreen() *Prescreen {
+    return &prescreen_settings;
+}
+
 pub const Options = struct {
     /// Terminal name. Null reads TERM from the injected environment.
     term: ?[]const u8 = null,
@@ -87,6 +103,10 @@ pub fn setupScreen(
 
     const size = screenSize(&term, options.output_fd);
     const sp = try screen.newterm(allocator, size.lines, size.columns);
+
+    sp.filtered = prescreen_settings.filter_mode;
+    sp.use_env = prescreen_settings.use_env;
+    sp.use_tioctl = prescreen_settings.use_tioctl;
 
     sp.terminfo_bytes = entry_bytes orelse &.{};
     sp.termtype = term;

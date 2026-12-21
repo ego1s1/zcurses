@@ -48,11 +48,6 @@ fn stubBool() callconv(.c) bool {
 fn stubVoid() callconv(.c) void {
 }
 
-/// SCREEN-returning stubs report NULL.
-fn stubScreen() callconv(.c) ?*SCREEN {
-    return null;
-}
-
 /// other pointer-returning stubs report NULL.
 fn stubPointer() callconv(.c) ?*anyopaque {
     return null;
@@ -65,21 +60,15 @@ fn stubAttr() callconv(.c) attr_t {
 
 // One @export per stub symbol. tools/symbol_diff.py reads this table.
 comptime {
-    // int: 57 symbols
+    // int: 40 symbols
     @export(&stubInt, .{ .name = "assume_default_colors" });
-    @export(&stubInt, .{ .name = "curs_set" });
-    @export(&stubInt, .{ .name = "def_prog_mode" });
-    @export(&stubInt, .{ .name = "def_shell_mode" });
     @export(&stubInt, .{ .name = "deleteln" });
-    @export(&stubInt, .{ .name = "erasewchar" });
     @export(&stubInt, .{ .name = "extended_color_content" });
     @export(&stubInt, .{ .name = "extended_pair_content" });
     @export(&stubInt, .{ .name = "extended_slk_color" });
     @export(&stubInt, .{ .name = "init_extended_color" });
     @export(&stubInt, .{ .name = "init_extended_pair" });
     @export(&stubInt, .{ .name = "insertln" });
-    @export(&stubInt, .{ .name = "intrflush" });
-    @export(&stubInt, .{ .name = "killwchar" });
     @export(&stubInt, .{ .name = "mcprint" });
     @export(&stubInt, .{ .name = "mvderwin" });
     @export(&stubInt, .{ .name = "mvgetch" });
@@ -89,14 +78,9 @@ comptime {
     @export(&stubInt, .{ .name = "mvwgetnstr" });
     @export(&stubInt, .{ .name = "mvwgetstr" });
     @export(&stubInt, .{ .name = "redrawwin" });
-    @export(&stubInt, .{ .name = "reset_prog_mode" });
-    @export(&stubInt, .{ .name = "reset_shell_mode" });
-    @export(&stubInt, .{ .name = "resetty" });
     @export(&stubInt, .{ .name = "ripoffline" });
-    @export(&stubInt, .{ .name = "savetty" });
     @export(&stubInt, .{ .name = "scrl" });
     @export(&stubInt, .{ .name = "set_tabsize" });
-    @export(&stubInt, .{ .name = "setscrreg" });
     @export(&stubInt, .{ .name = "slk_attr_off" });
     @export(&stubInt, .{ .name = "slk_attr_on" });
     @export(&stubInt, .{ .name = "slk_attr_set" });
@@ -112,30 +96,15 @@ comptime {
     @export(&stubInt, .{ .name = "slk_set" });
     @export(&stubInt, .{ .name = "slk_touch" });
     @export(&stubInt, .{ .name = "slk_wset" });
-    @export(&stubInt, .{ .name = "typeahead" });
     @export(&stubInt, .{ .name = "use_default_colors" });
-    @export(&stubInt, .{ .name = "use_extended_names" });
-    @export(&stubInt, .{ .name = "use_legacy_coding" });
-    @export(&stubInt, .{ .name = "use_screen" });
     @export(&stubInt, .{ .name = "use_window" });
     @export(&stubInt, .{ .name = "wdeleteln" });
     @export(&stubInt, .{ .name = "wgetdelay" });
-    @export(&stubInt, .{ .name = "wgetscrreg" });
     @export(&stubInt, .{ .name = "winsertln" });
-    @export(&stubInt, .{ .name = "wsetscrreg" });
     // bool: 1 symbols
     @export(&stubBool, .{ .name = "is_keypad" });
-    // void: 8 symbols
-    @export(&stubVoid, .{ .name = "exit_curses" });
-    @export(&stubVoid, .{ .name = "filter" });
-    @export(&stubVoid, .{ .name = "nofilter" });
-    @export(&stubVoid, .{ .name = "noqiflush" });
-    @export(&stubVoid, .{ .name = "qiflush" });
+    // void: 1 symbols
     @export(&stubVoid, .{ .name = "reset_color_pairs" });
-    @export(&stubVoid, .{ .name = "use_env" });
-    @export(&stubVoid, .{ .name = "use_tioctl" });
-    // screen: 1 symbols
-    @export(&stubScreen, .{ .name = "new_prescr" });
     // pointer: 2 symbols
     @export(&stubPointer, .{ .name = "slk_label" });
     @export(&stubPointer, .{ .name = "wunctrl" });
@@ -158,12 +127,12 @@ comptime {
         _ = @import("cabi/terminfo.zig");
         _ = @import("cabi/printscan.zig");
         _ = @import("cabi/wideins.zig");
+        _ = @import("cabi/termstate.zig");
     }
 }
 
 test "stub helpers report failure" {
     try std.testing.expectEqual(ERR, stubInt());
-    try std.testing.expectEqual(@as(?*SCREEN, null), stubScreen());
     try std.testing.expectEqual(@as(?*anyopaque, null), stubPointer());
     try std.testing.expectEqual(false, stubBool());
     try std.testing.expectEqual(@as(attr_t, @bitCast(ERR)), stubAttr());
