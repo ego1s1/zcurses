@@ -5,3 +5,4 @@ cabi/lifecycle.zig
 cabi/color.zig
 cabi/windows.zig
 cabi/input.zig
+cabi/misc.zig

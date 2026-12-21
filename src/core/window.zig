@@ -63,6 +63,20 @@ pub const Window = struct {
     delay: i32 = -1,
     /// C win->_notimeout: no timeout on function-key sequences.
     notimeout: bool = false,
+    /// C win->_bkgd and _bkgrnd: the background cell held by the window.
+    /// The C struct keeps a chtype and a cchar_t; one wide cell holds both
+    /// views and the narrow chtype is derived from it. The merged erase
+    /// paths do not consult it yet.
+    background: cell.NCURSES_CH_T = line.blankCell(),
+    /// C win->_idlok: allow insert/delete-line optimization.
+    idlok: bool = false,
+    /// C win->_idcok: allow insert/delete-character optimization (C default
+    /// is TRUE).
+    idcok: bool = true,
+    /// C win->_immed: refresh after every change.
+    immedok: bool = false,
+    /// C win->_sync: propagate changes to ancestors after every change.
+    syncok: bool = false,
     /// Owned or borrowed row ownership; never inferred from flags.
     ownership: Ownership,
     /// Intrusive list links owned by the SCREEN registry.
