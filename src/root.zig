@@ -12,6 +12,8 @@ pub const core = .{
     .line = @import("core/line.zig"),
     .window = @import("core/window.zig"),
     .screen = @import("core/screen.zig"),
+    .box = @import("core/box.zig"),
+    .color = @import("core/color.zig"),
 };
 
 pub const tinfo = .{
@@ -20,6 +22,12 @@ pub const tinfo = .{
     .write = @import("tinfo/write.zig"),
     .scan = @import("tinfo/scan.zig"),
     .parse = @import("tinfo/parse.zig"),
+    .db = @import("tinfo/db.zig"),
+    .setup = @import("tinfo/setup.zig"),
+};
+
+pub const gen = .{
+    .fallback = @import("gen/fallback.zig"),
 };
 
 test "version reads 6.4" {
@@ -44,6 +52,14 @@ test "wave 2 modules are reachable from the root" {
     std.testing.refAllDecls(tinfo.write);
     std.testing.refAllDecls(tinfo.scan);
     std.testing.refAllDecls(tinfo.parse);
+}
+
+test "wave 3 modules are reachable from the root" {
+    std.testing.refAllDecls(core.box);
+    std.testing.refAllDecls(core.color);
+    std.testing.refAllDecls(tinfo.db);
+    std.testing.refAllDecls(tinfo.setup);
+    std.testing.refAllDecls(gen.fallback);
 }
 
 test "build options are exported" {

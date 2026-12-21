@@ -110,7 +110,7 @@ fn setupTermConfig(
 /// Build a Termtype from a fallback entry. All values are static literals.
 fn materialize(spec: fallback.Entry) Termtype {
     var result: Termtype = .{ .names = spec.names };
-    for (spec.booleans) |cap| result.booleans[cap.index] = cap.value;
+    for (spec.booleans) |cap| result.booleans[cap.index] = if (cap.value) .on else .off;
     for (spec.numbers) |cap| result.numbers[cap.index] = cap.value;
     for (spec.strings) |cap| result.strings[cap.index] = .{ .value = cap.value };
     return result;
