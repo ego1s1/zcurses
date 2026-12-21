@@ -211,17 +211,23 @@ def render(stubs, modules):
         out.append("}")
         out.append("")
     out.append("test \"stub helpers report failure\" {")
-    out.append("    try std.testing.expectEqual(ERR, stubInt());")
-    out.append("    try std.testing.expectEqual(@as(?*WINDOW, null), stubWindow());")
-    out.append("    try std.testing.expectEqual(@as(?*SCREEN, null), stubScreen());")
-    out.append("    try std.testing.expectEqual(@as(?*anyopaque, null), stubPointer());")
-    out.append("    try std.testing.expectEqual(false, stubBool());")
-    out.append("    try std.testing.expectEqual(@as(c_char, 0), stubChar());")
-    out.append("    try std.testing.expectEqual(@as(mmask_t, 0), stubMmask());")
-    out.append("    try std.testing.expectEqual(@as(chtype, @bitCast(ERR)), stubChtype());")
-    out.append("    try std.testing.expectEqual(@as(attr_t, @bitCast(ERR)), stubAttr());")
-    out.append("    try std.testing.expectEqual(@as(c_uint, @bitCast(ERR)), stubUnsigned());")
-    out.append("    stubVoid();")
+    checks = [
+        ("int", "    try std.testing.expectEqual(ERR, stubInt());"),
+        ("window", "    try std.testing.expectEqual(@as(?*WINDOW, null), stubWindow());"),
+        ("screen", "    try std.testing.expectEqual(@as(?*SCREEN, null), stubScreen());"),
+        ("pointer", "    try std.testing.expectEqual(@as(?*anyopaque, null), stubPointer());"),
+        ("bool", "    try std.testing.expectEqual(false, stubBool());"),
+        ("char", "    try std.testing.expectEqual(@as(c_char, 0), stubChar());"),
+        ("mmask", "    try std.testing.expectEqual(@as(mmask_t, 0), stubMmask());"),
+        ("chtype", "    try std.testing.expectEqual(@as(chtype, @bitCast(ERR)), stubChtype());"),
+        ("attr", "    try std.testing.expectEqual(@as(attr_t, @bitCast(ERR)), stubAttr());"),
+        ("unsigned", "    try std.testing.expectEqual(@as(c_uint, @bitCast(ERR)), stubUnsigned());"),
+        ("void", "    stubVoid();"),
+    ]
+    # A kind whose last stub became a real implementation has no helper left.
+    for kind, check in checks:
+        if kind in kinds:
+            out.append(check)
     out.append("}")
     return "\n".join(out) + "\n"
 

@@ -73,11 +73,6 @@ fn stubAttr() callconv(.c) attr_t {
     return @bitCast(ERR);
 }
 
-/// event-mask stubs report no events.
-fn stubMmask() callconv(.c) mmask_t {
-    return 0;
-}
-
 /// character-returning stubs report NUL.
 fn stubChar() callconv(.c) c_char {
     return 0;
@@ -90,7 +85,7 @@ fn stubUnsigned() callconv(.c) c_uint {
 
 // One @export per stub symbol. tools/symbol_diff.py reads this table.
 comptime {
-    // int: 341 symbols
+    // int: 326 symbols
     @export(&stubInt, .{ .name = "COLOR_PAIR" });
     @export(&stubInt, .{ .name = "PAIR_NUMBER" });
     @export(&stubInt, .{ .name = "add_wch" });
@@ -145,7 +140,6 @@ comptime {
     @export(&stubInt, .{ .name = "extended_slk_color" });
     @export(&stubInt, .{ .name = "find_pair" });
     @export(&stubInt, .{ .name = "flash" });
-    @export(&stubInt, .{ .name = "flushinp" });
     @export(&stubInt, .{ .name = "free_pair" });
     @export(&stubInt, .{ .name = "get_escdelay" });
     @export(&stubInt, .{ .name = "get_wch" });
@@ -155,17 +149,13 @@ comptime {
     @export(&stubInt, .{ .name = "getbegy" });
     @export(&stubInt, .{ .name = "getbkgrnd" });
     @export(&stubInt, .{ .name = "getcchar" });
-    @export(&stubInt, .{ .name = "getch" });
     @export(&stubInt, .{ .name = "getcurx" });
     @export(&stubInt, .{ .name = "getcury" });
     @export(&stubInt, .{ .name = "getmaxx" });
     @export(&stubInt, .{ .name = "getmaxy" });
-    @export(&stubInt, .{ .name = "getmouse" });
     @export(&stubInt, .{ .name = "getn_wstr" });
-    @export(&stubInt, .{ .name = "getnstr" });
     @export(&stubInt, .{ .name = "getparx" });
     @export(&stubInt, .{ .name = "getpary" });
-    @export(&stubInt, .{ .name = "getstr" });
     @export(&stubInt, .{ .name = "has_key" });
     @export(&stubInt, .{ .name = "hline" });
     @export(&stubInt, .{ .name = "hline_set" });
@@ -194,12 +184,9 @@ comptime {
     @export(&stubInt, .{ .name = "inwstr" });
     @export(&stubInt, .{ .name = "key_defined" });
     @export(&stubInt, .{ .name = "keyok" });
-    @export(&stubInt, .{ .name = "keypad" });
     @export(&stubInt, .{ .name = "killwchar" });
     @export(&stubInt, .{ .name = "leaveok" });
     @export(&stubInt, .{ .name = "mcprint" });
-    @export(&stubInt, .{ .name = "meta" });
-    @export(&stubInt, .{ .name = "mouseinterval" });
     @export(&stubInt, .{ .name = "move" });
     @export(&stubInt, .{ .name = "mvadd_wch" });
     @export(&stubInt, .{ .name = "mvadd_wchnstr" });
@@ -283,8 +270,6 @@ comptime {
     @export(&stubInt, .{ .name = "mvwvline" });
     @export(&stubInt, .{ .name = "mvwvline_set" });
     @export(&stubInt, .{ .name = "napms" });
-    @export(&stubInt, .{ .name = "nodelay" });
-    @export(&stubInt, .{ .name = "notimeout" });
     @export(&stubInt, .{ .name = "overlay" });
     @export(&stubInt, .{ .name = "overwrite" });
     @export(&stubInt, .{ .name = "pair_content" });
@@ -341,8 +326,6 @@ comptime {
     @export(&stubInt, .{ .name = "touchwin" });
     @export(&stubInt, .{ .name = "typeahead" });
     @export(&stubInt, .{ .name = "unget_wch" });
-    @export(&stubInt, .{ .name = "ungetch" });
-    @export(&stubInt, .{ .name = "ungetmouse" });
     @export(&stubInt, .{ .name = "untouchwin" });
     @export(&stubInt, .{ .name = "use_default_colors" });
     @export(&stubInt, .{ .name = "use_extended_names" });
@@ -393,12 +376,9 @@ comptime {
     @export(&stubInt, .{ .name = "wget_wch" });
     @export(&stubInt, .{ .name = "wget_wstr" });
     @export(&stubInt, .{ .name = "wgetbkgrnd" });
-    @export(&stubInt, .{ .name = "wgetch" });
     @export(&stubInt, .{ .name = "wgetdelay" });
     @export(&stubInt, .{ .name = "wgetn_wstr" });
-    @export(&stubInt, .{ .name = "wgetnstr" });
     @export(&stubInt, .{ .name = "wgetscrreg" });
-    @export(&stubInt, .{ .name = "wgetstr" });
     @export(&stubInt, .{ .name = "whline" });
     @export(&stubInt, .{ .name = "whline_set" });
     @export(&stubInt, .{ .name = "win_wch" });
@@ -432,12 +412,11 @@ comptime {
     @export(&stubInt, .{ .name = "wtouchln" });
     @export(&stubInt, .{ .name = "wvline" });
     @export(&stubInt, .{ .name = "wvline_set" });
-    // bool: 23 symbols
+    // bool: 19 symbols
     @export(&stubBool, .{ .name = "can_change_color" });
     @export(&stubBool, .{ .name = "has_colors" });
     @export(&stubBool, .{ .name = "has_ic" });
     @export(&stubBool, .{ .name = "has_il" });
-    @export(&stubBool, .{ .name = "has_mouse" });
     @export(&stubBool, .{ .name = "is_cleared" });
     @export(&stubBool, .{ .name = "is_idcok" });
     @export(&stubBool, .{ .name = "is_idlok" });
@@ -453,10 +432,7 @@ comptime {
     @export(&stubBool, .{ .name = "is_syncok" });
     @export(&stubBool, .{ .name = "is_term_resized" });
     @export(&stubBool, .{ .name = "is_wintouched" });
-    @export(&stubBool, .{ .name = "mouse_trafo" });
-    @export(&stubBool, .{ .name = "wenclose" });
-    @export(&stubBool, .{ .name = "wmouse_trafo" });
-    // void: 19 symbols
+    // void: 17 symbols
     @export(&stubVoid, .{ .name = "bkgdset" });
     @export(&stubVoid, .{ .name = "bkgrndset" });
     @export(&stubVoid, .{ .name = "exit_curses" });
@@ -467,7 +443,6 @@ comptime {
     @export(&stubVoid, .{ .name = "noqiflush" });
     @export(&stubVoid, .{ .name = "qiflush" });
     @export(&stubVoid, .{ .name = "reset_color_pairs" });
-    @export(&stubVoid, .{ .name = "timeout" });
     @export(&stubVoid, .{ .name = "use_env" });
     @export(&stubVoid, .{ .name = "use_tioctl" });
     @export(&stubVoid, .{ .name = "wbkgdset" });
@@ -475,7 +450,6 @@ comptime {
     @export(&stubVoid, .{ .name = "wcursyncup" });
     @export(&stubVoid, .{ .name = "wsyncdown" });
     @export(&stubVoid, .{ .name = "wsyncup" });
-    @export(&stubVoid, .{ .name = "wtimeout" });
     // window: 8 symbols
     @export(&stubWindow, .{ .name = "derwin" });
     @export(&stubWindow, .{ .name = "dupwin" });
@@ -510,8 +484,6 @@ comptime {
     // attr: 2 symbols
     @export(&stubAttr, .{ .name = "slk_attr" });
     @export(&stubAttr, .{ .name = "term_attrs" });
-    // mmask: 1 symbols
-    @export(&stubMmask, .{ .name = "mousemask" });
     // char: 2 symbols
     @export(&stubChar, .{ .name = "erasechar" });
     @export(&stubChar, .{ .name = "killchar" });
@@ -526,6 +498,7 @@ comptime {
 comptime {
     if (builtin.link_libc or builtin.os.tag.isDarwin()) {
         _ = @import("cabi/lifecycle.zig");
+        _ = @import("cabi/input.zig");
     }
 }
 
@@ -536,7 +509,6 @@ test "stub helpers report failure" {
     try std.testing.expectEqual(@as(?*anyopaque, null), stubPointer());
     try std.testing.expectEqual(false, stubBool());
     try std.testing.expectEqual(@as(c_char, 0), stubChar());
-    try std.testing.expectEqual(@as(mmask_t, 0), stubMmask());
     try std.testing.expectEqual(@as(chtype, @bitCast(ERR)), stubChtype());
     try std.testing.expectEqual(@as(attr_t, @bitCast(ERR)), stubAttr());
     try std.testing.expectEqual(@as(c_uint, @bitCast(ERR)), stubUnsigned());

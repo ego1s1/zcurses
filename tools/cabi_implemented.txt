@@ -18,3 +18,26 @@ nl
 nonl
 halfdelay
 baudrate
+# Input and mouse shims (src/cabi/input.zig).
+wgetch
+getch
+ungetch
+wgetstr
+getstr
+wgetnstr
+getnstr
+keypad
+notimeout
+nodelay
+wtimeout
+timeout
+meta
+flushinp
+mousemask
+getmouse
+ungetmouse
+mouseinterval
+has_mouse
+wenclose
+wmouse_trafo
+mouse_trafo
