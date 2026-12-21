@@ -76,6 +76,10 @@ pub const Field = struct {
     form: ?*Form = null,
     /// C buf: nbuf + 1 buffers of bufferLength() cells plus a NUL each.
     buf: []u8,
+    /// Driver cursor: byte offset into buffer 0. C keeps currow/curcol on the
+    /// FORM and resets them on every field change; the merged driver
+    /// remembers the position per field instead.
+    cursor: usize = 0,
 
     /// Cells per buffer (C Buffer_Length).
     pub fn bufferLength(self: *const Field) usize {
