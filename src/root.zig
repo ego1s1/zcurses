@@ -9,11 +9,17 @@ pub const caps = @import("caps_table");
 pub const core = .{
     .attr = @import("core/attr.zig"),
     .cell = @import("core/cell.zig"),
+    .line = @import("core/line.zig"),
+    .window = @import("core/window.zig"),
+    .screen = @import("core/screen.zig"),
 };
 
 pub const tinfo = .{
     .termtype = @import("tinfo/termtype.zig"),
     .read = @import("tinfo/read.zig"),
+    .write = @import("tinfo/write.zig"),
+    .scan = @import("tinfo/scan.zig"),
+    .parse = @import("tinfo/parse.zig"),
 };
 
 test "version reads 6.4" {
@@ -29,6 +35,15 @@ test "wave 1 modules are reachable from the root" {
     std.testing.refAllDecls(core.attr);
     std.testing.refAllDecls(tinfo.termtype);
     std.testing.refAllDecls(tinfo.read);
+}
+
+test "wave 2 modules are reachable from the root" {
+    std.testing.refAllDecls(core.line);
+    std.testing.refAllDecls(core.window);
+    std.testing.refAllDecls(core.screen);
+    std.testing.refAllDecls(tinfo.write);
+    std.testing.refAllDecls(tinfo.scan);
+    std.testing.refAllDecls(tinfo.parse);
 }
 
 test "build options are exported" {
