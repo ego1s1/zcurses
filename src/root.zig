@@ -46,6 +46,7 @@ pub const tty = .{
     .clear = @import("tty/clear.zig"),
     .screen = @import("tty/screen.zig"),
     .hashmap = @import("tty/hashmap.zig"),
+    .slk = @import("tty/slk.zig"),
     .sigwinch = @import("tty/sigwinch.zig"),
 };
 
@@ -187,6 +188,7 @@ test "wave 8 modules are reachable from the root" {
     std.testing.refAllDecls(tty.clear);
     std.testing.refAllDecls(tty.screen);
     std.testing.refAllDecls(tty.hashmap);
+    std.testing.refAllDecls(tty.slk);
     std.testing.refAllDecls(progs.tset);
     std.testing.refAllDecls(progs.reset_cmd);
 }
