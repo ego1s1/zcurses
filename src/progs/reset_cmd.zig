@@ -372,14 +372,10 @@ pub fn preInitMode(old: Termios) ?Termios {
 }
 
 /// `TAB3`'s bits: the BSDs spell it `OXTABS`, Linux uses the top of TABDLY.
+/// `flagMask` skips names the platform does not have and handles TABDLY's
+/// enum backing on Linux.
 fn tabDelayBits() FlagBits(std.c.tc_oflag_t) {
-    var value: std.c.tc_oflag_t = std.mem.zeroes(std.c.tc_oflag_t);
-    if (@hasField(std.c.tc_oflag_t, "OXTABS")) {
-        value.OXTABS = true;
-    } else if (@hasField(std.c.tc_oflag_t, "TABDLY")) {
-        value.TABDLY = std.math.maxInt(@FieldType(std.c.tc_oflag_t, "TABDLY"));
-    }
-    return @bitCast(value);
+    return flagMask(std.c.tc_oflag_t, .{ "OXTABS", "TABDLY" });
 }
 
 /// The `pad` capability's padding character, which setupterm exposes as the

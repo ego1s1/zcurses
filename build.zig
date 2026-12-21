@@ -116,6 +116,43 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(exe);
 
+    // Installable programs. The progs sources live under src/progs and import
+    // their siblings by relative path, which a module rooted at src/progs
+    // cannot reach upward. Each executable therefore gets a generated wrapper
+    // inside the zcurses module (rooted at src/) that re-exports the program's
+    // `main`. `reset` reuses tset's main: its argv0 dispatch selects reset.
+    const programs = [_]struct { name: []const u8, main: []const u8 }{
+        .{ .name = "tic", .main = "tic" },
+        .{ .name = "toe", .main = "toe" },
+        .{ .name = "clear", .main = "clear" },
+        .{ .name = "tabs", .main = "tabs" },
+        .{ .name = "tput", .main = "tput" },
+        .{ .name = "tset", .main = "tset" },
+        .{ .name = "infocmp", .main = "infocmp" },
+        .{ .name = "captoinfo", .main = "captoinfo" },
+        .{ .name = "reset", .main = "tset" },
+    };
+    const wrappers = b.addWriteFiles();
+    for (programs) |program| {
+        const wrapper = wrappers.add(
+            b.fmt("prog_{s}.zig", .{program.name}),
+            b.fmt("const progs = @import(\"zcurses\").progs;\n\npub const main = progs.{s}.main;\n", .{program.main}),
+        );
+        const program_exe = b.addExecutable(.{
+            .name = program.name,
+            .root_module = b.createModule(.{
+                .root_source_file = wrapper,
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .imports = &.{
+                    .{ .name = "zcurses", .module = mod },
+                },
+            }),
+        });
+        b.installArtifact(program_exe);
+    }
+
     const run_step = b.step("run", "Run the app");
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
