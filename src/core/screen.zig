@@ -24,6 +24,14 @@ pub const Screen = struct {
     newscr: ?*window.Window = null,
     stdscr: ?*window.Window = null,
 
+    /// Input mode flags from SCREEN: raw()/noraw() and cbreak()/nocbreak()
+    /// set raw and cbreak, echo()/noecho() set echo, nl()/nonl() set nl.
+    /// Defaults match the _nc_setupscreen macro (nl and echo on).
+    raw: bool = false,
+    cbreak: bool = false,
+    echo: bool = true,
+    nl: bool = true,
+
     /// Allocate a blank window on this screen and link it into the registry.
     pub fn newWindow(
         self: *Screen,
