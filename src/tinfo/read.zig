@@ -76,6 +76,8 @@ pub fn parseEntry(bytes: []const u8) ParseError!Termtype {
         .bool_count = bool_count,
         .num_count = num_count,
         .str_count = str_count,
+        // ncurses pads the standard slots past the header count with FALSE.
+        .booleans = @splat(.off),
     };
 
     var offset: usize = header_size;
@@ -91,10 +93,11 @@ pub fn parseEntry(bytes: []const u8) ParseError!Termtype {
         name_bytes;
     offset += want_names;
 
-    // Booleans.
+    // Booleans. ncurses reads the raw signed-char bytes, keeping TRUE, FALSE
+    // and the cancelled/absent sentinels.
     if (offset + bool_count > bytes.len) return error.Truncated;
     for (0..bool_count) |i| {
-        result.booleans[i] = bytes[offset + i] != 0;
+        result.booleans[i] = tt.decodeBoolean(bytes[offset + i]);
     }
     offset += bool_count;
 
@@ -316,8 +319,8 @@ test "golden parse of system xterm entry" {
     try testing.expectEqualStrings("xterm|xterm terminal emulator (X Window System)", entry.names);
 
     // Values cross-checked against `infocmp -1 xterm`.
-    try testing.expect(entry.booleans[1]); // auto_right_margin (am)
-    try testing.expect(entry.booleans[4]); // eat_newline_glitch (xenl)
+    try testing.expectEqual(tt.Boolean.on, entry.booleans[1]); // auto_right_margin (am)
+    try testing.expectEqual(tt.Boolean.on, entry.booleans[4]); // eat_newline_glitch (xenl)
     try testing.expectEqual(@as(i32, 80), entry.numbers[0]); // columns (cols)
     try testing.expectEqual(@as(i32, 8), entry.numbers[13]); // max_colors (colors)
     try expectStringValue(entry.strings[10], "\x1b[%i%p1%d;%p2%dH"); // cursor_address (cup)
@@ -327,7 +330,7 @@ test "golden parse of system xterm entry" {
     try testing.expectEqual(@as(usize, 38), entry.bool_count);
     try testing.expectEqual(@as(usize, 15), entry.num_count);
     try testing.expectEqual(@as(usize, 413), entry.str_count);
-    for (entry.booleans[38..]) |value| try testing.expect(!value);
+    for (entry.booleans[38..]) |value| try testing.expectEqual(tt.Boolean.off, value);
     for (entry.numbers[15..]) |value| try testing.expectEqual(@as(i32, -1), value);
     try expectAbsentString(entry.strings[413]);
 
@@ -379,8 +382,8 @@ test "synthetic MAGIC2 entry covers padding, 32-bit numbers and sentinels" {
     try testing.expectEqual(@as(usize, 3), entry.bool_count);
     try testing.expectEqual(@as(usize, 4), entry.num_count);
     try testing.expectEqual(@as(usize, 4), entry.str_count);
-    try testing.expectEqualSlices(bool, &[_]bool{ true, false, true }, entry.booleans[0..3]);
-    for (entry.booleans[3..]) |value| try testing.expect(!value);
+    try testing.expectEqualSlices(tt.Boolean, &[_]tt.Boolean{ .on, .off, .on }, entry.booleans[0..3]);
+    for (entry.booleans[3..]) |value| try testing.expectEqual(tt.Boolean.off, value);
     try testing.expectEqualSlices(i32, &[_]i32{ 80, 70_000, -1, -2 }, entry.numbers[0..4]);
     for (entry.numbers[4..]) |value| try testing.expectEqual(@as(i32, -1), value);
     try expectStringValue(entry.strings[0], "hello");
@@ -430,10 +433,10 @@ test "synthetic extended section covers pad rules, names and sentinels" {
 
     const entry = try parseEntry(b.bytes());
     try testing.expectEqualStrings("ext|demo", entry.names);
-    try testing.expect(entry.booleans[0]);
+    try testing.expectEqual(tt.Boolean.on, entry.booleans[0]);
     try testing.expectEqual(@as(i32, 7), entry.numbers[0]);
     try expectStringValue(entry.strings[0], "ok");
-    try testing.expectEqualSlices(bool, &[_]bool{ false, false }, entry.booleans[1..3]);
+    try testing.expectEqualSlices(tt.Boolean, &[_]tt.Boolean{ .off, .off }, entry.booleans[1..3]);
 
     const ext = entry.extended orelse return error.TestExpectedExtended;
     try testing.expectEqual(@as(usize, 3), ext.bool_count);
@@ -474,10 +477,34 @@ test "MAGIC (16-bit) entry trims zero counts and decodes numeric sentinels" {
     try testing.expectEqual(@as(usize, 0), entry.bool_count);
     try testing.expectEqual(@as(usize, 3), entry.num_count);
     try testing.expectEqual(@as(usize, 0), entry.str_count);
-    for (entry.booleans) |value| try testing.expect(!value);
+    for (entry.booleans) |value| try testing.expectEqual(tt.Boolean.off, value);
     try testing.expectEqualSlices(i32, &[_]i32{ -1, -2, 300 }, entry.numbers[0..3]);
     for (entry.numbers[3..]) |value| try testing.expectEqual(@as(i32, -1), value);
     for (entry.strings) |value| try expectAbsentString(value);
+    try testing.expect(entry.extended == null);
+}
+
+test "standard boolean bytes decode to typed states" {
+    var b: Builder = .{};
+    b.putU16(tt.MAGIC);
+    b.putI16(2); // "t\0"
+    b.putI16(5); // bool_count
+    b.putI16(0);
+    b.putI16(0);
+    b.putI16(0);
+    b.add("t\x00");
+    b.add(&[_]u8{ 0, 1, 0xfe, 0xff, 2 });
+    b.byte(0xaa); // even_boundary(name_size + bool_count)
+
+    const entry = try parseEntry(b.bytes());
+    try testing.expectEqual(tt.Boolean.off, entry.booleans[0]);
+    try testing.expectEqual(tt.Boolean.on, entry.booleans[1]);
+    try testing.expectEqual(tt.Boolean.cancelled, entry.booleans[2]);
+    try testing.expectEqual(tt.Boolean.absent, entry.booleans[3]);
+    // VALID_BOOLEAN rejects 2; ncurses' writer would normalize it to FALSE.
+    try testing.expectEqual(tt.Boolean.off, entry.booleans[4]);
+    // Slots past the header count are padded with FALSE, like read_entry.c.
+    for (entry.booleans[5..]) |value| try testing.expectEqual(tt.Boolean.off, value);
     try testing.expect(entry.extended == null);
 }
 

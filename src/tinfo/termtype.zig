@@ -29,6 +29,52 @@ pub const CANCELLED_NUMERIC: i32 = -2;
 pub const ABSENT_OFFSET: u16 = 0xffff;
 pub const CANCELLED_OFFSET: u16 = 0xfffe;
 
+/// Standard boolean capability state.
+///
+/// ncurses stores standard booleans in a signed char (`NCURSES_SBOOL`), so a
+/// compiled byte carries more than true and false: 0 is `FALSE`, 1 is `TRUE`,
+/// 254 is `CANCELLED_BOOLEAN` and 255 is `ABSENT_BOOLEAN` (`include/tic.h`).
+/// `on` and `off` are the only values `VALID_BOOLEAN` accepts.
+pub const Boolean = enum(u8) {
+    /// C's `FALSE` (0).
+    off = 0,
+    /// C's `TRUE` (1).
+    on = 1,
+    /// C's `CANCELLED_BOOLEAN` (254), from a source `@` cancellation.
+    cancelled = 0xfe,
+    /// C's `ABSENT_BOOLEAN` (255).
+    absent = 0xff,
+
+    pub fn isTrue(self: Boolean) bool {
+        return self == .on;
+    }
+
+    /// The canonical compiled byte for this state: 0, 1, 254 or 255.
+    pub fn raw(self: Boolean) u8 {
+        return @backingInt(self);
+    }
+};
+
+pub const ABSENT_BOOLEAN: Boolean = .absent;
+pub const CANCELLED_BOOLEAN: Boolean = .cancelled;
+
+/// Decode one compiled standard-boolean byte the way ncurses keeps it.
+///
+/// `read_entry.c` reads the bytes verbatim into `TERMTYPE.Booleans`. Only 0
+/// and 1 pass `VALID_BOOLEAN` (`include/tic.h`); 254 and 255 keep their
+/// cancelled and absent sentinels. Other nonzero bytes are malformed:
+/// `write_entry.c` writes `TRUE` only for exactly 1 and `FALSE` for
+/// everything else, so they decode as `off`.
+pub fn decodeBoolean(byte: u8) Boolean {
+    return switch (byte) {
+        0 => .off,
+        1 => .on,
+        0xfe => .cancelled,
+        0xff => .absent,
+        else => .off,
+    };
+}
+
 pub const Magic = enum(u16) {
     /// SVr2 format, 16-bit numbers.
     magic1 = MAGIC,
@@ -128,7 +174,7 @@ pub const Termtype = struct {
     str_count: usize = 0,
     /// Standard capabilities. Arrays are always the full header sizes;
     /// positions past the entry's trimmed counts hold the defaults below.
-    booleans: [BOOLCOUNT]bool = @splat(false),
+    booleans: [BOOLCOUNT]Boolean = @splat(ABSENT_BOOLEAN),
     numbers: [NUMCOUNT]i32 = @splat(ABSENT_NUMERIC),
     strings: [STRCOUNT]String = @splat(ABSENT_STRING),
     extended: ?Extended = null,
@@ -177,13 +223,29 @@ test "Termtype uses the generated header counts" {
     try std.testing.expectEqual(44, BOOLCOUNT);
     try std.testing.expectEqual(39, NUMCOUNT);
     try std.testing.expectEqual(414, STRCOUNT);
-    try std.testing.expectEqual(@as(usize, BOOLCOUNT), @sizeOf(@TypeOf(@as(Termtype, undefined).booleans)) / @sizeOf(bool));
+    try std.testing.expectEqual(@as(usize, BOOLCOUNT), @sizeOf(@TypeOf(@as(Termtype, undefined).booleans)) / @sizeOf(Boolean));
     try std.testing.expectEqual(@as(usize, NUMCOUNT), @sizeOf(@TypeOf(@as(Termtype, undefined).numbers)) / @sizeOf(i32));
     try std.testing.expectEqual(@as(usize, STRCOUNT), @sizeOf(@TypeOf(@as(Termtype, undefined).strings)) / @sizeOf(String));
 
     const tt: Termtype = .{};
-    try std.testing.expectEqualSlices(bool, &@as([BOOLCOUNT]bool, @splat(false)), &tt.booleans);
+    try std.testing.expectEqualSlices(Boolean, &@as([BOOLCOUNT]Boolean, @splat(ABSENT_BOOLEAN)), &tt.booleans);
     try std.testing.expectEqualSlices(i32, &@as([NUMCOUNT]i32, @splat(ABSENT_NUMERIC)), &tt.numbers);
     try std.testing.expect(tt.strings[0] == .absent);
     try std.testing.expect(tt.strings[STRCOUNT - 1] == .absent);
+}
+
+test "decodeBoolean keeps the sentinel bytes ncurses stores" {
+    try std.testing.expectEqual(Boolean.off, decodeBoolean(0));
+    try std.testing.expectEqual(Boolean.on, decodeBoolean(1));
+    try std.testing.expectEqual(Boolean.cancelled, decodeBoolean(254));
+    try std.testing.expectEqual(Boolean.absent, decodeBoolean(255));
+    // VALID_BOOLEAN rejects anything past 1.
+    try std.testing.expectEqual(Boolean.off, decodeBoolean(2));
+    try std.testing.expectEqual(Boolean.off, decodeBoolean(0x80));
+
+    try std.testing.expect(Boolean.on.isTrue());
+    try std.testing.expect(!Boolean.off.isTrue());
+    try std.testing.expect(!Boolean.cancelled.isTrue());
+    try std.testing.expect(!Boolean.absent.isTrue());
+    try std.testing.expectEqual(@as(u8, 254), Boolean.cancelled.raw());
 }
