@@ -7,10 +7,27 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-      - run: zig build test
+      - name: Test
+        run: zig build test
+      - name: ReleaseSmall build
+        run: zig build -Doptimize=ReleaseSmall
+      - name: Size probe
+        run: python3 tools/size_probe.py --lib "$(find zig-out/lib -maxdepth 1 -type f -name 'libncursesw.*' ! -name '*.a' | head -n 1)"
+      - name: Symbol diff
+        run: python3 tools/symbol_diff.py --lib "$(find zig-out/lib -maxdepth 1 -type f -name 'libncursesw.*' ! -name '*.a' | head -n 1)" --list none
+      - name: Cross compile (x86_64-linux-gnu)
+        if: runner.os == 'macOS'
+        run: zig build -Dtarget=x86_64-linux-gnu -Doptimize=ReleaseSmall --prefix zig-out/cross
+      - name: Cross artifact sizes
+        if: runner.os == 'macOS'
+        run: ls -l zig-out/cross/lib zig-out/cross/bin
