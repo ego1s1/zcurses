@@ -207,41 +207,46 @@ export fn tigetflag(capname: ?[*:0]const u8) callconv(.c) c_int {
 }
 
 export fn tigetnum(capname: ?[*:0]const u8) callconv(.c) c_int {
-    const name = span(capname) orelse return ERR;
-    if (name.len == 0) return ERR;
-    const term = currentTerm() orelse return ERR;
+    // C defaults to CANCELLED_NUMERIC (-2) for unknown names, wrong kinds,
+    // and no terminal; a found number that is absent or cancelled is -1.
+    const name = span(capname) orelse return -2;
+    if (name.len == 0) return -2;
+    const term = currentTerm() orelse return -2;
 
     if (parse.lookupCap(name)) |cap| {
-        if (cap.kind != .number) return ERR;
-        // Absent is -1 and cancelled -2, exactly as the entry stores them.
-        return term.numbers[cap.index];
+        if (cap.kind != .number) return -2;
+        const value = term.numbers[cap.index];
+        return if (value >= 0) value else ERR;
     }
     if (extendedRef(term, name)) |ref| {
-        if (ref.kind != .number) return ERR;
+        if (ref.kind != .number) return -2;
         const ext = term.extended.?;
         const value = ext.number(ref.index);
-        return if (value == termtype.ABSENT_NUMERIC) ERR else value;
+        return if (value >= 0) value else ERR;
     }
-    return ERR;
+    return -2;
 }
 
 export fn tigetstr(capname: ?[*:0]const u8) callconv(.c) ?[*:0]u8 {
-    const name = span(capname) orelse return null;
-    if (name.len == 0) return null;
-    const term = currentTerm() orelse return null;
+    // C defaults to CANCELLED_STRING ((char *)-1) for unknown names, wrong
+    // kinds, and no terminal; a found string that is absent or cancelled
+    // is NULL because setupterm forces cancelled strings to null.
+    const name = span(capname) orelse return absentCString();
+    if (name.len == 0) return absentCString();
+    const term = currentTerm() orelse return absentCString();
 
     if (parse.lookupCap(name)) |cap| {
         if (cap.kind != .string) return absentCString();
-        const bytes = term.stringBytes(cap.index) orelse return absentCString();
+        const bytes = term.stringBytes(cap.index) orelse return null;
         return borrowedCString(bytes);
     }
     if (extendedRef(term, name)) |ref| {
         if (ref.kind != .string) return absentCString();
         const ext = term.extended.?;
-        const bytes = ext.string(ref.index).bytes() orelse return absentCString();
+        const bytes = ext.string(ref.index).bytes() orelse return null;
         return borrowedCString(bytes);
     }
-    return null;
+    return absentCString();
 }
 
 /// Static copy for termname: C's `_nc_first_name` returns the first alias,
@@ -249,7 +254,10 @@ export fn tigetstr(capname: ?[*:0]const u8) callconv(.c) ?[*:0]u8 {
 var short_name: [termtype.MAX_NAME_SIZE]u8 = undefined;
 
 export fn termname() callconv(.c) ?[*:0]u8 {
-    const term = currentTerm() orelse return null;
+    const term = currentTerm() orelse {
+        short_name[0] = 0;
+        return short_name[0..0 :0].ptr;
+    };
     const end = std.mem.indexOfScalar(u8, term.names, '|') orelse term.names.len;
     const length = @min(end, short_name.len - 1);
     @memcpy(short_name[0..length], term.names[0..length]);
@@ -257,14 +265,19 @@ export fn termname() callconv(.c) ?[*:0]u8 {
     return short_name[0..length :0].ptr;
 }
 
-/// Static copy for longname: C returns the whole term_names field, the short
-/// name first, but the in-core names slice carries no trailing NUL.
+/// Static copy for longname: C scans back to the last `|` and returns what
+/// follows it, or an empty string when there is no terminal.
 var long_name: [termtype.MAX_NAME_SIZE]u8 = undefined;
 
 export fn longname() callconv(.c) ?[*:0]u8 {
-    const term = currentTerm() orelse return null;
-    const length = @min(term.names.len, long_name.len - 1);
-    @memcpy(long_name[0..length], term.names[0..length]);
+    const term = currentTerm() orelse {
+        long_name[0] = 0;
+        return long_name[0..0 :0].ptr;
+    };
+    const start = if (std.mem.lastIndexOfScalar(u8, term.names, '|')) |pipe| pipe + 1 else 0;
+    const tail = term.names[start..];
+    const length = @min(tail.len, long_name.len - 1);
+    @memcpy(long_name[0..length], tail[0..length]);
     long_name[length] = 0;
     return long_name[0..length :0].ptr;
 }
@@ -1124,29 +1137,34 @@ test "tiget queries resolve against the current screen" {
 
     try testing.expectEqual(@as(c_int, 132), tigetnum("cols"));
     try testing.expectEqual(@as(c_int, 43), tigetnum("lines"));
-    try testing.expectEqual(@as(c_int, ERR), tigetnum("am"));
-    try testing.expectEqual(@as(c_int, ERR), tigetnum("zz-none"));
+    // Wrong kinds and unknown names are CANCELLED_NUMERIC (-2); an absent
+    // numeric such as widcs is -1.
+    try testing.expectEqual(@as(c_int, -2), tigetnum("am"));
+    try testing.expectEqual(@as(c_int, ERR), tigetnum("widcs"));
+    try testing.expectEqual(@as(c_int, -2), tigetnum("zz-none"));
 
     const cup = tigetstr("cup").?;
     try testing.expectEqualStrings("\x1b[%i%p1%d;%p2%dH", std.mem.span(cup));
     // The long name resolves to the same slot.
     try testing.expectEqual(cup, tigetstr("cursor_address").?);
-    // Absent strings are (char *)(-1), non-strings too.
+    // Non-strings and unknown names are (char *)(-1); a found string that
+    // is absent (rfi here) is NULL.
     try testing.expectEqual(@as(usize, std.math.maxInt(usize)), @intFromPtr(tigetstr("smcup").?));
     try testing.expectEqual(@as(usize, std.math.maxInt(usize)), @intFromPtr(tigetstr("cols").?));
-    try testing.expectEqual(@as(?[*:0]u8, null), tigetstr("zz-none"));
+    try testing.expectEqual(@as(?[*:0]u8, null), tigetstr("rfi"));
+    try testing.expectEqual(@as(usize, std.math.maxInt(usize)), @intFromPtr(tigetstr("zz-none").?));
 
     try testing.expectEqualStrings("qc-term", std.mem.span(termname().?));
-    try testing.expectEqualStrings("qc-term|query test", std.mem.span(longname().?));
+    try testing.expectEqualStrings("query test", std.mem.span(longname().?));
 }
 
 test "tiget queries with no screen take the C failure values" {
     lifecycle.setCurrentScreen(null);
     try testing.expectEqual(@as(c_int, ERR), tigetflag("am"));
-    try testing.expectEqual(@as(c_int, ERR), tigetnum("cols"));
-    try testing.expectEqual(@as(?[*:0]u8, null), tigetstr("cup"));
-    try testing.expectEqual(@as(?[*:0]u8, null), termname());
-    try testing.expectEqual(@as(?[*:0]u8, null), longname());
+    try testing.expectEqual(@as(c_int, -2), tigetnum("cols"));
+    try testing.expectEqual(@as(usize, std.math.maxInt(usize)), @intFromPtr(tigetstr("cup").?));
+    try testing.expectEqualStrings("", std.mem.span(termname().?));
+    try testing.expectEqualStrings("", std.mem.span(longname().?));
 }
 
 test "extended capabilities resolve after the standard table" {
