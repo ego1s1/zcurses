@@ -1,6 +1,9 @@
 //! Scalar field types: the validation half of ncurses form's built-in
-//! TYPE_ALPHA, TYPE_ALNUM, TYPE_INTEGER, TYPE_NUMERIC and TYPE_IPV4.
-//! Mirrors fty_alpha.c, fty_alnum.c, fty_int.c, fty_num.c and fty_ipv4.c.
+//! TYPE_ALPHA, TYPE_ALNUM, TYPE_INTEGER, TYPE_NUMERIC, TYPE_IPV4, TYPE_ENUM
+//! and TYPE_REGEXP plus the generic user type. Mirrors fty_alpha.c,
+//! fty_alnum.c, fty_int.c, fty_num.c, fty_ipv4.c, fty_enum.c, fty_generic.c
+//! and fty_regex.c; the enum, user and regexp descriptors live in
+//! types_enum.zig and types_regex.zig.
 //!
 //! Each descriptor carries the C type arguments and validates one field
 //! buffer, returning `.accept` or `.reject` like the C `fcheck` callback.
@@ -16,6 +19,8 @@
 //! effect belongs to the form driver and is not part of these pure validators.
 
 const std = @import("std");
+const types_enum = @import("types_enum.zig");
+const types_regex = @import("types_regex.zig");
 
 /// The C `fcheck` outcome for one buffer.
 pub const Verdict = enum { accept, reject };
@@ -291,15 +296,27 @@ pub const Scalar = union(enum) {
     integer: Integer,
     numeric: Numeric,
     ipv4: Ipv4,
+    @"enum": types_enum.Enum,
+    user: types_enum.User,
+    regexp: types_regex.Regexp,
 
-    pub fn validate(self: Scalar, buffer: []const u8) Verdict {
+    /// Like validate() but keeps a regexp engine error instead of rejecting;
+    /// the other descriptors cannot fail.
+    pub fn check(self: Scalar, buffer: []const u8) types_regex.Error!Verdict {
         return switch (self) {
             .alpha => |t| t.validate(buffer),
             .alnum => |t| t.validate(buffer),
             .integer => |t| t.validate(buffer),
             .numeric => |t| t.validate(buffer),
             .ipv4 => |t| t.validate(buffer),
+            .@"enum" => |t| verdict(t.validate(buffer)),
+            .user => |t| verdict(t.validate(buffer)),
+            .regexp => |t| verdict((try t.check(buffer)) == .match),
         };
+    }
+
+    pub fn validate(self: Scalar, buffer: []const u8) Verdict {
+        return self.check(buffer) catch .reject;
     }
 };
 
@@ -432,4 +449,39 @@ test "scalar dispatch reaches every descriptor" {
     const scalar = Scalar{ .ipv4 = .{} };
     try std.testing.expectEqual(Verdict.accept, scalar.validate("10.0.0.1"));
     try std.testing.expectEqual(Verdict.reject, scalar.validate("10.0.0"));
+}
+
+const UserProbe = struct {
+    prefix: []const u8,
+    calls: usize = 0,
+};
+
+fn userProbe(ctx: *UserProbe, buffer: []const u8) bool {
+    ctx.calls += 1;
+    return std.mem.startsWith(u8, buffer, ctx.prefix);
+}
+
+test "scalar dispatch reaches enum user and regexp descriptors" {
+    const choices = [_][]const u8{ "one", "two" };
+    const enum_type = Scalar{ .@"enum" = .{ .choices = &choices } };
+    try std.testing.expectEqual(Verdict.accept, enum_type.validate("two"));
+    try std.testing.expectEqual(Verdict.reject, enum_type.validate("three"));
+
+    var probe = UserProbe{ .prefix = "ab" };
+    const user_type = Scalar{ .user = try types_enum.user(
+        UserProbe,
+        &probe,
+        .{ .validate = userProbe },
+    ) };
+    try std.testing.expectEqual(Verdict.accept, user_type.validate("abc"));
+    try std.testing.expectEqual(Verdict.reject, user_type.validate("xyz"));
+    try std.testing.expectEqual(@as(usize, 2), probe.calls);
+
+    const regexp_type = Scalar{ .regexp = try types_regex.Regexp.init("^a+$") };
+    try std.testing.expectEqual(Verdict.accept, regexp_type.validate("aaa"));
+    try std.testing.expectEqual(Verdict.reject, regexp_type.validate("b"));
+    try std.testing.expectError(
+        error.Unsupported,
+        (Scalar{ .regexp = .{ .pattern = "(a)" } }).check("a"),
+    );
 }
