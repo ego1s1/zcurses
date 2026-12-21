@@ -58,14 +58,9 @@ fn stubPointer() callconv(.c) ?*anyopaque {
     return null;
 }
 
-/// attr_t-returning stubs report ERR.
-fn stubAttr() callconv(.c) attr_t {
-    return @bitCast(ERR);
-}
-
 // One @export per stub symbol. tools/symbol_diff.py reads this table.
 comptime {
-    // int: 71 symbols
+    // int: 55 symbols
     @export(&stubInt, .{ .name = "assume_default_colors" });
     @export(&stubInt, .{ .name = "curs_set" });
     @export(&stubInt, .{ .name = "def_prog_mode" });
@@ -74,7 +69,6 @@ comptime {
     @export(&stubInt, .{ .name = "erasewchar" });
     @export(&stubInt, .{ .name = "extended_color_content" });
     @export(&stubInt, .{ .name = "extended_pair_content" });
-    @export(&stubInt, .{ .name = "extended_slk_color" });
     @export(&stubInt, .{ .name = "getcchar" });
     @export(&stubInt, .{ .name = "init_extended_color" });
     @export(&stubInt, .{ .name = "init_extended_pair" });
@@ -108,21 +102,6 @@ comptime {
     @export(&stubInt, .{ .name = "set_tabsize" });
     @export(&stubInt, .{ .name = "setcchar" });
     @export(&stubInt, .{ .name = "setscrreg" });
-    @export(&stubInt, .{ .name = "slk_attr_off" });
-    @export(&stubInt, .{ .name = "slk_attr_on" });
-    @export(&stubInt, .{ .name = "slk_attr_set" });
-    @export(&stubInt, .{ .name = "slk_attroff" });
-    @export(&stubInt, .{ .name = "slk_attron" });
-    @export(&stubInt, .{ .name = "slk_attrset" });
-    @export(&stubInt, .{ .name = "slk_clear" });
-    @export(&stubInt, .{ .name = "slk_color" });
-    @export(&stubInt, .{ .name = "slk_init" });
-    @export(&stubInt, .{ .name = "slk_noutrefresh" });
-    @export(&stubInt, .{ .name = "slk_refresh" });
-    @export(&stubInt, .{ .name = "slk_restore" });
-    @export(&stubInt, .{ .name = "slk_set" });
-    @export(&stubInt, .{ .name = "slk_touch" });
-    @export(&stubInt, .{ .name = "slk_wset" });
     @export(&stubInt, .{ .name = "typeahead" });
     @export(&stubInt, .{ .name = "use_default_colors" });
     @export(&stubInt, .{ .name = "use_extended_names" });
@@ -150,11 +129,8 @@ comptime {
     @export(&stubVoid, .{ .name = "use_tioctl" });
     // screen: 1 symbols
     @export(&stubScreen, .{ .name = "new_prescr" });
-    // pointer: 2 symbols
-    @export(&stubPointer, .{ .name = "slk_label" });
+    // pointer: 1 symbols
     @export(&stubPointer, .{ .name = "wunctrl" });
-    // attr: 1 symbols
-    @export(&stubAttr, .{ .name = "slk_attr" });
 }
 
 // Implementation modules from tools/cabi_modules.txt. Importing each
@@ -171,6 +147,7 @@ comptime {
         _ = @import("cabi/misc.zig");
         _ = @import("cabi/terminfo.zig");
         _ = @import("cabi/printscan.zig");
+        _ = @import("cabi/slk.zig");
     }
 }
 
@@ -179,6 +156,5 @@ test "stub helpers report failure" {
     try std.testing.expectEqual(@as(?*SCREEN, null), stubScreen());
     try std.testing.expectEqual(@as(?*anyopaque, null), stubPointer());
     try std.testing.expectEqual(false, stubBool());
-    try std.testing.expectEqual(@as(attr_t, @bitCast(ERR)), stubAttr());
     stubVoid();
 }

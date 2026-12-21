@@ -9,3 +9,4 @@ cabi/wide.zig
 cabi/misc.zig
 cabi/terminfo.zig
 cabi/printscan.zig
+cabi/slk.zig
