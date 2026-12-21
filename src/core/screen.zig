@@ -6,8 +6,13 @@
 
 const std = @import("std");
 const attr = @import("attr.zig");
+const cell = @import("cell.zig");
 const line = @import("line.zig");
 const window = @import("window.zig");
+
+/// C delwin failures: the window is not registered on this screen, or it is
+/// still the parent of a live subwindow.
+pub const DelwinError = error{ NotInWindowList, HasSubwindows };
 
 pub const Screen = struct {
     allocator: std.mem.Allocator,
@@ -45,6 +50,50 @@ pub const Screen = struct {
         self.windows = win;
     }
 
+    /// Finish a freshly created subwindow: add screen-relative flags that
+    /// _nc_makenew computes, then link it into the registry.
+    fn adoptSubwindow(self: *Screen, win: *window.Window) void {
+        win.flags |= window.computeFlags(
+            win.height(),
+            win.width(),
+            win.begy,
+            win.begx,
+            self.lines,
+            self.columns,
+        );
+        self.linkWindow(win);
+    }
+
+    /// Allocate a subwindow of `parent` at offsets inside the parent and link
+    /// it into this screen's registry (C derwin through _nc_makenew).
+    pub fn newDerwin(
+        self: *Screen,
+        parent: *window.Window,
+        num_lines: usize,
+        num_columns: usize,
+        begy: i32,
+        begx: i32,
+    ) !*window.Window {
+        const win = try window.derwin(parent, self.allocator, num_lines, num_columns, begy, begx);
+        self.adoptSubwindow(win);
+        return win;
+    }
+
+    /// Allocate a subwindow at absolute screen coordinates (C subwin) and
+    /// link it into this screen's registry.
+    pub fn newSubwin(
+        self: *Screen,
+        parent: *window.Window,
+        num_lines: usize,
+        num_columns: usize,
+        begy: i32,
+        begx: i32,
+    ) !*window.Window {
+        const win = try window.subwin(parent, self.allocator, num_lines, num_columns, begy, begx);
+        self.adoptSubwindow(win);
+        return win;
+    }
+
     /// Remove a window from the intrusive list without freeing it.
     pub fn unlinkWindow(self: *Screen, win: *window.Window) void {
         if (win.prev) |prev| {
@@ -57,10 +106,55 @@ pub const Screen = struct {
         win.next = null;
     }
 
+    /// C delwin: free a registered window. Fails like C ERR when the window is
+    /// not on this screen or still has live subwindows. Deleting a subwindow
+    /// touches its parent; the borrowed rows are never freed.
+    pub fn delwin(self: *Screen, win: *window.Window) DelwinError!void {
+        var found = false;
+        var has_child = false;
+        var it = self.windows;
+        while (it) |w| : (it = w.next) {
+            if (w == win) {
+                found = true;
+            } else if (w.isSubwindow() and w.parentWindow() == win) {
+                has_child = true;
+            }
+        }
+        if (!found) return error.NotInWindowList;
+        if (has_child) return error.HasSubwindows;
+
+        if (win.isSubwindow()) {
+            if (win.parentWindow()) |parent| parent.touch();
+        } else if (self.curscr) |curscr| {
+            curscr.touch();
+        }
+
+        self.unlinkWindow(win);
+        if (self.curscr == win) self.curscr = null;
+        if (self.newscr == win) self.newscr = null;
+        if (self.stdscr == win) self.stdscr = null;
+        window.destroy(win, self.allocator);
+    }
+
+    /// C mvwin: reposition a window on this screen and mark it changed.
+    /// Windows must fit entirely on the screen.
+    pub fn moveWindow(self: *Screen, win: *window.Window, by: i32, bx: i32) !void {
+        if (win.flags & window.ISPAD != 0) return error.InvalidWindow;
+        if (by < 0 or bx < 0) return error.OutOfBounds;
+        const y: usize = @intCast(by);
+        const x: usize = @intCast(bx);
+        if (y + win.height() > self.lines or x + win.width() > self.columns) {
+            return error.OutOfBounds;
+        }
+        win.begy = @intCast(y);
+        win.begx = @intCast(x);
+        win.touch();
+    }
+
     fn isParentOfRemaining(self: *const Screen, target: *const window.Window) bool {
         var it = self.windows;
         while (it) |w| : (it = w.next) {
-            if (w != target and w.parent == target) return true;
+            if (w != target and w.parentWindow() == target) return true;
         }
         return false;
     }
@@ -181,8 +275,7 @@ test "delscreen frees all windows leaf first with zero leaks" {
     const sp = try newterm(std.testing.allocator, 24, 80);
 
     const parent = try sp.newWindow(10, 10, 2, 2);
-    const child = try sp.newWindow(4, 4, 3, 3);
-    child.parent = parent;
+    _ = try sp.newSubwin(parent, 4, 4, 3, 3);
     _ = try sp.newWindow(2, 2, 0, 0);
 
     var count: usize = 0;
@@ -203,4 +296,106 @@ test "newterm rejects invalid screen dimensions" {
         error.InvalidDimensions,
         newterm(std.testing.allocator, 24, 0),
     );
+}
+
+fn charCell(ch: u8) cell.NCURSES_CH_T {
+    var c = line.blankCell();
+    c.chars[0] = ch;
+    return c;
+}
+
+test "delwin refuses a parent with a live subwindow" {
+    const sp = try newterm(std.testing.allocator, 24, 80);
+    defer delscreen(sp);
+
+    const parent = try sp.newWindow(10, 20, 2, 2);
+    const child = try sp.newSubwin(parent, 4, 6, 3, 3);
+    try std.testing.expect(child.isSubwindow());
+    try std.testing.expectEqual(parent, child.parentWindow().?);
+    // subwin at (3,3) on a parent at (2,2) is offset (1,1) inside it.
+    try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 1), child.subwindow().?.pary);
+    try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 1), child.subwindow().?.parx);
+
+    try std.testing.expectError(error.HasSubwindows, sp.delwin(parent));
+    // The refused parent is still registered and usable.
+    try parent.setCell(0, 0, charCell('A'));
+    try std.testing.expectEqual(charCell('A'), try parent.getCell(0, 0));
+
+    // A child write lands in the parent storage.
+    try child.setCell(2, 4, charCell('X'));
+    try std.testing.expectEqual(charCell('X'), try parent.getCell(3, 5));
+
+    // Deleting the child touches the parent and leaves its rows intact.
+    parent.untouch();
+    try std.testing.expect(!parent.isTouched());
+    try sp.delwin(child);
+    try std.testing.expect(parent.isTouched());
+    try std.testing.expectEqual(charCell('X'), try parent.getCell(3, 5));
+
+    // With the child gone the parent can be deleted.
+    try sp.delwin(parent);
+    var count: usize = 0;
+    var it = sp.windows;
+    while (it) |w| : (it = w.next) count += 1;
+    try std.testing.expectEqual(@as(usize, 3), count);
+}
+
+test "delwin clears stdscr curscr and newscr slots" {
+    const sp = try newterm(std.testing.allocator, 24, 80);
+    defer delscreen(sp);
+
+    try sp.delwin(sp.stdscr.?);
+    try std.testing.expectEqual(@as(?*window.Window, null), sp.stdscr);
+    try std.testing.expect(sp.curscr != null);
+    try std.testing.expect(sp.newscr != null);
+
+    try sp.delwin(sp.curscr.?);
+    try std.testing.expectEqual(@as(?*window.Window, null), sp.curscr);
+
+    try sp.delwin(sp.newscr.?);
+    try std.testing.expectEqual(@as(?*window.Window, null), sp.newscr);
+    try std.testing.expectEqual(@as(?*window.Window, null), sp.windows);
+}
+
+test "delwin rejects a window that is not registered" {
+    const sp = try newterm(std.testing.allocator, 24, 80);
+    defer delscreen(sp);
+
+    const loose = try window.create(std.testing.allocator, 2, 2, 0, 0, 0);
+    defer window.destroy(loose, std.testing.allocator);
+    try std.testing.expectError(error.NotInWindowList, sp.delwin(loose));
+}
+
+test "failed newDerwin leaves the registry unchanged" {
+    const sp = try newterm(std.testing.allocator, 24, 80);
+    defer delscreen(sp);
+
+    const parent = try sp.newWindow(4, 4, 0, 0);
+    try std.testing.expectError(error.InvalidArgument, sp.newDerwin(parent, 5, 5, 0, 0));
+
+    var count: usize = 0;
+    var it = sp.windows;
+    while (it) |w| : (it = w.next) count += 1;
+    try std.testing.expectEqual(@as(usize, 4), count);
+}
+
+test "moveWindow repositions and touches, rejecting off screen moves" {
+    const sp = try newterm(std.testing.allocator, 24, 80);
+    defer delscreen(sp);
+
+    const win = try sp.newWindow(5, 10, 1, 1);
+    win.untouch();
+    try std.testing.expect(!win.isTouched());
+
+    try sp.moveWindow(win, 3, 4);
+    try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 3), win.begy);
+    try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 4), win.begx);
+    try std.testing.expect(win.isTouched());
+
+    try std.testing.expectError(error.OutOfBounds, sp.moveWindow(win, 20, 0));
+    try std.testing.expectError(error.OutOfBounds, sp.moveWindow(win, 0, 71));
+    try std.testing.expectError(error.OutOfBounds, sp.moveWindow(win, -1, 0));
+    // Rejected moves leave the position alone.
+    try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 3), win.begy);
+    try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 4), win.begx);
 }
