@@ -1,14 +1,16 @@
 //! Mouse report decoding and mouse state for wgetch.
 //! Mirrors ncurses base/lib_mouse.c: the X10 and SGR 1006 report decoders,
 //! the pressed-button tracking that names a released button, the circular
-//! event queue and the mousemask, getmouse, ungetmouse and mouseinterval
-//! entry points.
+//! event queue, the mousemask, getmouse, ungetmouse and mouseinterval entry
+//! points, the _nc_mouse_parse gesture collapse and the wenclose and
+//! wmouse_trafo transforms.
 //!
 //! The decoder is fed bytes from the unified input queue instead of reading
 //! the descriptor itself. The report format is injected: `modeFromXm` turns
-//! the terminfo XM capability string into a Mode. Gesture parsing
-//! (_nc_mouse_parse: click collapse and wheel transforms) is not part of
-//! this port.
+//! the terminfo XM capability string into a Mode. C times its gesture runs
+//! with the read loop's click-interval wait; here events carry timestamps,
+//! from explicit event times or an injected clock, so the decoder itself
+//! never reads a clock.
 
 const std = @import("std");
 
@@ -110,6 +112,25 @@ fn maskRelease(button: u32) mmask_t {
     return mouseMask(button, NCURSES_BUTTON_RELEASED);
 }
 
+fn maskClick(button: u32) mmask_t {
+    return mouseMask(button, NCURSES_BUTTON_CLICKED);
+}
+
+fn maskDoubleClick(button: u32) mmask_t {
+    return mouseMask(button, NCURSES_DOUBLE_CLICKED);
+}
+
+fn maskTripleClick(button: u32) mmask_t {
+    return mouseMask(button, NCURSES_TRIPLE_CLICKED);
+}
+
+/// C MASK_CHANGED(x): the older event's press bit and the newer event's
+/// release bit agree, so the pair really changed that button.
+fn maskChanged(older: MouseEvent, newer: MouseEvent, button: u32) bool {
+    return ((older.bstate & maskPress(button)) == 0) ==
+        ((newer.bstate & maskRelease(button)) == 0);
+}
+
 /// The mouse report format, selected from the XM capability.
 pub const Mode = enum { x10, sgr1006 };
 
@@ -141,6 +162,10 @@ pub const MouseEvent = struct {
     y: i32 = 0,
     z: i32 = 0,
     bstate: mmask_t = 0,
+    /// Milliseconds on the caller's clock when the report was decoded. C has
+    /// no such field: its wgetch loop measures the gap between events
+    /// instead. Untimed events never collapse into gestures.
+    time_ms: ?i64 = null,
 };
 
 /// One decoded step of a mouse report.
@@ -366,12 +391,30 @@ pub const Decoder = struct {
     }
 };
 
-/// C SCREEN's mouse state: the event queue, the requested mask, the click
-/// interval and the decoder with its button tracking.
+/// Milliseconds since an arbitrary epoch, from an injected clock.
+pub const ClockFn = *const fn (ctx: *anyopaque) i64;
+
+/// An injected millisecond clock and its context, shaped like the other
+/// injected hooks. Gesture timing never reads a clock on its own.
+pub const Clock = struct {
+    ctx: *anyopaque,
+    nowFn: ClockFn,
+
+    pub fn now(self: Clock) i64 {
+        return self.nowFn(self.ctx);
+    }
+};
+
+/// C SCREEN's mouse state: the event queue, the requested masks, the click
+/// interval, the pending gesture run and the decoder with its button
+/// tracking.
 pub const MouseState = struct {
     decoder: Decoder,
     /// C _mouse_mask: the events the application asked for.
     mask: mmask_t = 0,
+    /// C _mouse_mask2: `mask` widened with the press, release and click
+    /// states gesture assembly needs.
+    mask2: mmask_t = 0,
     /// C _mouse_events: the circular event queue. Unlike C, which hands back
     /// the newest event first, this ring is first in, first out.
     events: [MAX_EVENTS]MouseEvent = @splat(.{}),
@@ -381,6 +424,12 @@ pub const MouseState = struct {
     count: usize = 0,
     /// C _maxclick: the click interval in milliseconds.
     maxclick: i32 = DEFAULT_MAXCLICK,
+    /// Injected clock: stamps untimed events and expires pending runs.
+    clock: ?Clock = null,
+    /// The pending gesture run, oldest first: C's events between
+    /// `_mouse_eventp` and the last `_nc_mouse_parse` call.
+    run: [MAX_EVENTS]MouseEvent = @splat(.{}),
+    run_len: usize = 0,
 
     pub fn init(mode: Mode) MouseState {
         return .{ .decoder = Decoder.init(mode) };
@@ -392,6 +441,23 @@ pub const MouseState = struct {
     pub fn mousemask(self: *MouseState, newmask: mmask_t) mmask_t {
         const previous = self.mask;
         self.mask = newmask & supported;
+
+        // C builds _mouse_mask2 alongside _mouse_mask: requesting a gesture
+        // also retains the intermediate states used to assemble it.
+        self.mask2 = self.mask;
+        var button: u32 = 1;
+        while (button <= MAX_BUTTONS) : (button += 1) {
+            if ((self.mask2 & mouseMask(button, NCURSES_TRIPLE_CLICKED)) != 0) {
+                self.mask2 |= mouseMask(button, NCURSES_DOUBLE_CLICKED);
+            }
+            if ((self.mask2 & mouseMask(button, NCURSES_DOUBLE_CLICKED)) != 0) {
+                self.mask2 |= mouseMask(button, NCURSES_BUTTON_CLICKED);
+            }
+            if ((self.mask2 & mouseMask(button, NCURSES_BUTTON_CLICKED)) != 0) {
+                self.mask2 |= mouseMask(button, NCURSES_BUTTON_PRESSED) |
+                    mouseMask(button, NCURSES_BUTTON_RELEASED);
+            }
+        }
         return previous;
     }
 
@@ -400,20 +466,39 @@ pub const MouseState = struct {
         return self.mask != 0;
     }
 
-    /// Append a decoded event, dropping the oldest when the ring is full,
-    /// like C overwriting the next slot of its circular list.
+    /// Append a decoded event. With an injected clock an untimed event is
+    /// stamped with it; timed events join the pending gesture run.
     pub fn push(self: *MouseState, event: MouseEvent) void {
-        if (self.count == MAX_EVENTS) {
-            self.events[self.head] = event;
-            self.head = (self.head + 1) % MAX_EVENTS;
-            return;
+        var stamped = event;
+        if (stamped.time_ms == null) {
+            if (self.clock) |clock| stamped.time_ms = clock.now();
         }
-        self.events[(self.head + self.count) % MAX_EVENTS] = event;
-        self.count += 1;
+        self.queue(stamped);
+    }
+
+    /// Append a decoded event stamped at `time_ms`.
+    pub fn pushAt(self: *MouseState, event: MouseEvent, time_ms: i64) void {
+        var stamped = event;
+        stamped.time_ms = time_ms;
+        self.queue(stamped);
+    }
+
+    /// End the pending gesture run and queue the surviving events. Returns
+    /// whether the newest one matches the requested mask, C
+    /// _nc_mouse_parse's result. C calls this from wgetch when the click
+    /// interval expires; with timestamps the caller decides when a run ends.
+    pub fn flush(self: *MouseState) bool {
+        if (self.run_len == 0) return false;
+        const len = self.run_len;
+        self.run_len = 0;
+        const kept = self.collapseRun(len);
+        for (self.run[0..kept]) |event| self.pushRing(event);
+        return kept > 0 and (self.run[kept - 1].bstate & self.mask) != 0;
     }
 
     /// C getmouse: pop the next event, or null (C ERR) when none is queued.
     pub fn getmouse(self: *MouseState) ?MouseEvent {
+        self.expireRun();
         if (self.count == 0) return null;
         const event = self.events[self.head];
         self.head = (self.head + 1) % MAX_EVENTS;
@@ -424,7 +509,8 @@ pub const MouseState = struct {
     /// C ungetmouse: requeue an event at the front so the next getmouse
     /// returns it. Returns false when the queue is full. C also ungetches
     /// KEY_MOUSE onto the keyboard queue; that half belongs to the caller
-    /// holding the FIFO.
+    /// holding the FIFO. Gesture assembly is bypassed, as in C, where the
+    /// event lands past the run.
     pub fn ungetmouse(self: *MouseState, event: MouseEvent) bool {
         if (self.count == MAX_EVENTS) return false;
         self.head = (self.head + MAX_EVENTS - 1) % MAX_EVENTS;
@@ -451,7 +537,216 @@ pub const MouseState = struct {
         }
         return result;
     }
+
+    /// Feed one payload byte stamped at `time_ms`; a completed report
+    /// carries the time of its last byte.
+    pub fn feedAt(self: *MouseState, byte: u8, time_ms: i64) Feed {
+        const result = self.decoder.feed(byte);
+        switch (result) {
+            .event => |event| self.pushAt(event, time_ms),
+            else => {},
+        }
+        return result;
+    }
+
+    /// Queue an event: timed events join the gesture run, untimed ones go
+    /// straight to the ring because a run cannot be split by time without
+    /// stamps.
+    fn queue(self: *MouseState, event: MouseEvent) void {
+        if (event.time_ms == null) {
+            _ = self.flush();
+            self.pushRing(event);
+            return;
+        }
+        self.append(event);
+    }
+
+    /// Append to the gesture run, ending the run first on a gap longer than
+    /// the click interval or when the run buffer is full.
+    fn append(self: *MouseState, event: MouseEvent) void {
+        if (self.run_len > 0) {
+            const last = self.run[self.run_len - 1].time_ms.?;
+            if (event.time_ms.? - last > self.maxclick or self.run_len == self.run.len) {
+                _ = self.flush();
+            }
+        }
+        self.run[self.run_len] = event;
+        self.run_len += 1;
+    }
+
+    /// Collapse the run when the injected clock shows it older than the
+    /// click interval; C's wgetch gets here by its read timeout.
+    fn expireRun(self: *MouseState) void {
+        if (self.run_len == 0) return;
+        const clock = self.clock orelse return;
+        const last = self.run[self.run_len - 1].time_ms orelse return;
+        if (clock.now() - last > self.maxclick) _ = self.flush();
+    }
+
+    /// Append an event to the ring, dropping the oldest when full, like C
+    /// overwriting the next slot of its circular list.
+    fn pushRing(self: *MouseState, event: MouseEvent) void {
+        if (self.count == MAX_EVENTS) {
+            self.events[self.head] = event;
+            self.head = (self.head + 1) % MAX_EVENTS;
+            return;
+        }
+        self.events[(self.head + self.count) % MAX_EVENTS] = event;
+        self.count += 1;
+    }
+
+    /// C _nc_mouse_parse's two passes over a run of `len` events: merge
+    /// press/release pairs into clicks, then click runs into double and
+    /// triple clicks. Leaves the survivors at the front of `run` and returns
+    /// how many there are.
+    fn collapseRun(self: *MouseState, len: usize) usize {
+        // First pass: merge press/release pairs that name the same cell and
+        // whose press and release bits agree for every button.
+        var ep: usize = 0;
+        while (ep + 1 < len) : (ep += 1) {
+            const next = ep + 1;
+            if (self.run[ep].id == INVALID_EVENT or self.run[next].id == INVALID_EVENT) continue;
+            if (self.run[ep].x != self.run[next].x or self.run[ep].y != self.run[next].y) continue;
+            if ((self.run[ep].bstate & BUTTON_PRESSED) == 0) continue;
+            if ((self.run[next].bstate & BUTTON_PRESSED) != 0) continue;
+
+            var changed = true;
+            var button: u32 = 1;
+            while (button <= MAX_BUTTONS) : (button += 1) {
+                if (!maskChanged(self.run[ep], self.run[next], button)) {
+                    changed = false;
+                    break;
+                }
+            }
+            if (!changed) continue;
+
+            var merge = false;
+            button = 1;
+            while (button <= MAX_BUTTONS) : (button += 1) {
+                if ((self.mask2 & maskClick(button)) != 0 and
+                    (self.run[ep].bstate & maskPress(button)) != 0)
+                {
+                    self.run[next].bstate &= ~maskRelease(button);
+                    self.run[next].bstate |= maskClick(button);
+                    merge = true;
+                }
+            }
+            if (merge) self.run[ep].id = INVALID_EVENT;
+        }
+
+        // Discard events the application's extended mask does not cover.
+        for (self.run[0..len]) |*event| {
+            if (event.id != INVALID_EVENT and (event.bstate & self.mask2) == 0) {
+                event.id = INVALID_EVENT;
+            }
+        }
+
+        var kept: usize = 0;
+        for (self.run[0..len]) |event| {
+            if (event.id == INVALID_EVENT) continue;
+            self.run[kept] = event;
+            kept += 1;
+        }
+
+        // Second pass: merge click runs forward. Click plus click becomes a
+        // double click, then double click plus click becomes a triple click,
+        // so a triple click is reported by its third event only.
+        var i: usize = 0;
+        while (i + 1 < kept) {
+            if ((self.run[i].bstate & BUTTON_CLICKED) != 0 and
+                (self.run[i + 1].bstate & BUTTON_CLICKED) != 0)
+            {
+                var merge = false;
+                var button: u32 = 1;
+                while (button <= MAX_BUTTONS) : (button += 1) {
+                    if ((self.mask2 & maskDoubleClick(button)) != 0 and
+                        (self.run[i].bstate & maskClick(button)) != 0 and
+                        (self.run[i + 1].bstate & maskClick(button)) != 0)
+                    {
+                        self.run[i + 1].bstate &= ~maskClick(button);
+                        self.run[i + 1].bstate |= maskDoubleClick(button);
+                        merge = true;
+                    }
+                }
+                if (merge) {
+                    removeRun(&self.run, i, &kept);
+                    continue;
+                }
+            }
+            if ((self.run[i].bstate & BUTTON_DOUBLE_CLICKED) != 0 and
+                (self.run[i + 1].bstate & BUTTON_CLICKED) != 0)
+            {
+                var merge = false;
+                var button: u32 = 1;
+                while (button <= MAX_BUTTONS) : (button += 1) {
+                    if ((self.mask2 & maskTripleClick(button)) != 0 and
+                        (self.run[i].bstate & maskDoubleClick(button)) != 0 and
+                        (self.run[i + 1].bstate & maskClick(button)) != 0)
+                    {
+                        self.run[i + 1].bstate &= ~maskClick(button);
+                        self.run[i + 1].bstate |= maskTripleClick(button);
+                        merge = true;
+                    }
+                }
+                if (merge) {
+                    removeRun(&self.run, i, &kept);
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        return kept;
+    }
 };
+
+/// Shift `run` left over the event at `index` and shrink `count`.
+fn removeRun(run: []MouseEvent, index: usize, count: *usize) void {
+    var i = index;
+    while (i + 1 < count.*) : (i += 1) run[i] = run[i + 1];
+    count.* -= 1;
+}
+
+/// The geometry of a window in screen cells, taken from the merged WINDOW
+/// fields: the origin (begy, begx), the largest valid index (maxy, maxx) and
+/// the pad row offset (C _yoffset, which the merged WINDOW does not carry so
+/// ordinary windows leave it zero).
+pub const WindowRect = struct {
+    begy: i32,
+    begx: i32,
+    maxy: i32,
+    maxx: i32,
+    yoffset: i32 = 0,
+};
+
+/// C wenclose: whether the screen location (y, x) falls inside `rect`. Both
+/// edges are inclusive as in C: the covered rows are begy+yoffset through
+/// begy+maxy+yoffset and the columns begx through begx+maxx.
+pub fn wenclose(rect: WindowRect, y: i32, x: i32) bool {
+    const row = y - rect.yoffset;
+    return rect.begy <= row and rect.begx <= x and
+        (rect.begx + rect.maxx) >= x and (rect.begy + rect.maxy) >= row;
+}
+
+/// A cell in screen or window coordinates.
+pub const Point = struct { y: i32, x: i32 };
+
+/// C wmouse_trafo: convert `point` between window-relative and screen
+/// coordinates. Returns null (C FALSE) when the point is outside the window
+/// and leaves the caller's value unchanged, as C does.
+pub fn wmouseTrafo(rect: WindowRect, point: Point, to_screen: bool) ?Point {
+    if (to_screen) {
+        const screen_point = Point{
+            .y = point.y + rect.begy + rect.yoffset,
+            .x = point.x + rect.begx,
+        };
+        return if (wenclose(rect, screen_point.y, screen_point.x)) screen_point else null;
+    }
+    if (!wenclose(rect, point.y, point.x)) return null;
+    return .{
+        .y = point.y - (rect.begy + rect.yoffset),
+        .x = point.x - rect.begx,
+    };
+}
 
 /// Feed `bytes` until the decoder stops needing input and return that result.
 fn feedAll(decoder: *Decoder, bytes: []const u8) Feed {
@@ -674,4 +969,182 @@ test "feed queues a completed report" {
     try std.testing.expectEqual(@as(i32, 1), event.x);
     try std.testing.expectEqual(@as(i32, 2), event.y);
     try std.testing.expectEqual(BUTTON1_PRESSED, event.bstate);
+}
+
+test "press and release inside the interval collapse to a click" {
+    var state = MouseState.init(.sgr1006);
+    _ = state.mousemask(ALL_MOUSE_EVENTS);
+
+    state.pushAt(.{ .x = 5, .y = 3, .bstate = BUTTON1_PRESSED }, 1000);
+    state.pushAt(.{ .x = 5, .y = 3, .bstate = BUTTON1_RELEASED }, 1050);
+    try std.testing.expect(state.flush());
+
+    const event = state.getmouse().?;
+    try std.testing.expectEqual(BUTTON1_CLICKED, event.bstate);
+    try std.testing.expectEqual(@as(i32, 5), event.x);
+    try std.testing.expectEqual(@as(i32, 3), event.y);
+    try std.testing.expectEqual(@as(?MouseEvent, null), state.getmouse());
+}
+
+test "a second click inside the interval becomes a double click" {
+    var state = MouseState.init(.sgr1006);
+    _ = state.mousemask(ALL_MOUSE_EVENTS);
+
+    state.pushAt(.{ .x = 5, .y = 3, .bstate = BUTTON1_PRESSED }, 1000);
+    state.pushAt(.{ .x = 5, .y = 3, .bstate = BUTTON1_RELEASED }, 1050);
+    state.pushAt(.{ .x = 5, .y = 3, .bstate = BUTTON1_PRESSED }, 1100);
+    state.pushAt(.{ .x = 5, .y = 3, .bstate = BUTTON1_RELEASED }, 1150);
+    try std.testing.expect(state.flush());
+
+    try std.testing.expectEqual(BUTTON1_DOUBLE_CLICKED, state.getmouse().?.bstate);
+    try std.testing.expectEqual(@as(?MouseEvent, null), state.getmouse());
+}
+
+test "a third click becomes a triple click on the third event only" {
+    var state = MouseState.init(.sgr1006);
+    _ = state.mousemask(ALL_MOUSE_EVENTS);
+
+    var time: i64 = 1000;
+    for (0..3) |_| {
+        state.pushAt(.{ .x = 5, .y = 3, .bstate = BUTTON1_PRESSED }, time);
+        time += 50;
+        state.pushAt(.{ .x = 5, .y = 3, .bstate = BUTTON1_RELEASED }, time);
+        time += 50;
+    }
+    try std.testing.expect(state.flush());
+
+    // The first and second clicks were folded into the third: one event,
+    // carrying only the triple-click bit.
+    const event = state.getmouse().?;
+    try std.testing.expectEqual(BUTTON1_TRIPLE_CLICKED, event.bstate);
+    try std.testing.expectEqual(@as(?MouseEvent, null), state.getmouse());
+}
+
+test "a release after the interval leaves the press and release plain" {
+    var state = MouseState.init(.sgr1006);
+    _ = state.mousemask(ALL_MOUSE_EVENTS);
+
+    state.pushAt(.{ .x = 5, .y = 3, .bstate = BUTTON1_PRESSED }, 1000);
+    // 300 ms is past the 166 ms default interval: the run ends at the press.
+    state.pushAt(.{ .x = 5, .y = 3, .bstate = BUTTON1_RELEASED }, 1300);
+    _ = state.flush();
+
+    try std.testing.expectEqual(BUTTON1_PRESSED, state.getmouse().?.bstate);
+    try std.testing.expectEqual(BUTTON1_RELEASED, state.getmouse().?.bstate);
+    try std.testing.expectEqual(@as(?MouseEvent, null), state.getmouse());
+}
+
+test "no click merge when the mask does not request clicks" {
+    var state = MouseState.init(.sgr1006);
+    _ = state.mousemask(BUTTON1_PRESSED | BUTTON1_RELEASED);
+
+    state.pushAt(.{ .x = 5, .y = 3, .bstate = BUTTON1_PRESSED }, 1000);
+    state.pushAt(.{ .x = 5, .y = 3, .bstate = BUTTON1_RELEASED }, 1050);
+    _ = state.flush();
+
+    try std.testing.expectEqual(BUTTON1_PRESSED, state.getmouse().?.bstate);
+    try std.testing.expectEqual(BUTTON1_RELEASED, state.getmouse().?.bstate);
+}
+
+test "a motion report between press and release prevents the click merge" {
+    var state = MouseState.init(.sgr1006);
+    _ = state.mousemask(ALL_MOUSE_EVENTS | REPORT_MOUSE_POSITION);
+
+    state.pushAt(.{ .x = 5, .y = 3, .bstate = BUTTON1_PRESSED }, 1000);
+    state.pushAt(.{ .x = 6, .y = 3, .bstate = REPORT_MOUSE_POSITION }, 1010);
+    state.pushAt(.{ .x = 5, .y = 3, .bstate = BUTTON1_RELEASED }, 1020);
+    _ = state.flush();
+
+    try std.testing.expectEqual(BUTTON1_PRESSED, state.getmouse().?.bstate);
+    try std.testing.expectEqual(REPORT_MOUSE_POSITION, state.getmouse().?.bstate);
+    try std.testing.expectEqual(BUTTON1_RELEASED, state.getmouse().?.bstate);
+}
+
+test "mousemask widens the assembly mask for requested gestures" {
+    var state = MouseState.init(.x10);
+    _ = state.mousemask(BUTTON1_DOUBLE_CLICKED);
+    try std.testing.expectEqual(BUTTON1_DOUBLE_CLICKED, state.mask);
+    try std.testing.expect((state.mask2 & BUTTON1_DOUBLE_CLICKED) != 0);
+    try std.testing.expect((state.mask2 & BUTTON1_CLICKED) != 0);
+    try std.testing.expect((state.mask2 & BUTTON1_PRESSED) != 0);
+    try std.testing.expect((state.mask2 & BUTTON1_RELEASED) != 0);
+    try std.testing.expect((state.mask2 & BUTTON1_TRIPLE_CLICKED) == 0);
+
+    _ = state.mousemask(BUTTON1_TRIPLE_CLICKED);
+    try std.testing.expect((state.mask2 & BUTTON1_DOUBLE_CLICKED) != 0);
+    try std.testing.expect((state.mask2 & BUTTON1_CLICKED) != 0);
+
+    _ = state.mousemask(0);
+    try std.testing.expectEqual(@as(mmask_t, 0), state.mask2);
+}
+
+test "an injected clock stamps events and expires the pending run" {
+    const FakeClock = struct {
+        time: i64 = 0,
+        fn now(ctx: *anyopaque) i64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.time;
+        }
+    };
+    var fake = FakeClock{ .time = 1000 };
+    var state = MouseState.init(.sgr1006);
+    _ = state.mousemask(ALL_MOUSE_EVENTS);
+    state.clock = .{ .ctx = &fake, .nowFn = FakeClock.now };
+
+    state.push(.{ .x = 5, .y = 3, .bstate = BUTTON1_PRESSED });
+    fake.time = 1050;
+    state.push(.{ .x = 5, .y = 3, .bstate = BUTTON1_RELEASED });
+
+    // The run is still open: getmouse has nothing to hand back yet.
+    try std.testing.expectEqual(@as(?MouseEvent, null), state.getmouse());
+
+    // Once the clock passes the click interval the run collapses.
+    fake.time = 1400;
+    try std.testing.expectEqual(BUTTON1_CLICKED, state.getmouse().?.bstate);
+    try std.testing.expectEqual(@as(?MouseEvent, null), state.getmouse());
+}
+
+test "X10 wheel reports map to buttons 4 and 5" {
+    var up = Decoder.init(.x10);
+    try expectEvent(feedAll(&up, &.{ 96, 33, 33 }), .{ .bstate = BUTTON4_PRESSED });
+
+    var down = Decoder.init(.x10);
+    try expectEvent(feedAll(&down, &.{ 97, 33, 33 }), .{ .bstate = BUTTON5_PRESSED });
+}
+
+test "wenclose includes the C boundary rows and columns" {
+    const rect = WindowRect{ .begy = 2, .begx = 3, .maxy = 5, .maxx = 10 };
+    // The covered rows are 2 through 7 and columns 3 through 13.
+    try std.testing.expect(wenclose(rect, 2, 3));
+    try std.testing.expect(wenclose(rect, 4, 8));
+    try std.testing.expect(wenclose(rect, 7, 13));
+    try std.testing.expect(!wenclose(rect, 1, 3));
+    try std.testing.expect(!wenclose(rect, 2, 2));
+    try std.testing.expect(!wenclose(rect, 8, 13));
+    try std.testing.expect(!wenclose(rect, 7, 14));
+
+    // A pad's row offset shifts the covered rows down the screen.
+    const pad = WindowRect{ .begy = 2, .begx = 3, .maxy = 5, .maxx = 10, .yoffset = 1 };
+    try std.testing.expect(!wenclose(pad, 2, 3));
+    try std.testing.expect(wenclose(pad, 3, 3));
+    try std.testing.expect(wenclose(pad, 8, 13));
+    try std.testing.expect(!wenclose(pad, 9, 13));
+}
+
+test "wmouseTrafo converts screen to window coordinates and back" {
+    const rect = WindowRect{ .begy = 2, .begx = 3, .maxy = 5, .maxx = 10 };
+
+    try std.testing.expectEqual(Point{ .y = 2, .x = 3 }, wmouseTrafo(rect, .{ .y = 0, .x = 0 }, true).?);
+    try std.testing.expectEqual(Point{ .y = 7, .x = 13 }, wmouseTrafo(rect, .{ .y = 5, .x = 10 }, true).?);
+    try std.testing.expectEqual(Point{ .y = 5, .x = 10 }, wmouseTrafo(rect, .{ .y = 7, .x = 13 }, false).?);
+
+    // Outside the window nothing converts, matching wenclose.
+    try std.testing.expectEqual(@as(?Point, null), wmouseTrafo(rect, .{ .y = 8, .x = 13 }, false));
+    try std.testing.expectEqual(@as(?Point, null), wmouseTrafo(rect, .{ .y = 1, .x = 3 }, false));
+    try std.testing.expectEqual(@as(?Point, null), wmouseTrafo(rect, .{ .y = 7, .x = 14 }, true));
+
+    // The pad row offset applies on the way out and on the way back.
+    const pad = WindowRect{ .begy = 2, .begx = 3, .maxy = 5, .maxx = 10, .yoffset = 1 };
+    try std.testing.expectEqual(Point{ .y = 3, .x = 3 }, wmouseTrafo(pad, .{ .y = 0, .x = 0 }, true).?);
+    try std.testing.expectEqual(Point{ .y = 0, .x = 0 }, wmouseTrafo(pad, .{ .y = 3, .x = 3 }, false).?);
 }
