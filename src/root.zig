@@ -27,6 +27,7 @@ pub const input = .{
     .getch = @import("input/getch.zig"),
     .getstr = @import("input/getstr.zig"),
     .options = @import("input/options.zig"),
+    .tries = @import("input/tries.zig"),
 };
 
 pub const tty = .{
@@ -40,6 +41,9 @@ pub const tty = .{
     .insdel_char = @import("tty/insdel_char.zig"),
     .scrolln = @import("tty/scrolln.zig"),
     .hardscroll = @import("tty/hardscroll.zig"),
+    .clear = @import("tty/clear.zig"),
+    .screen = @import("tty/screen.zig"),
+    .hashmap = @import("tty/hashmap.zig"),
 };
 
 pub const progs = .{
@@ -51,6 +55,8 @@ pub const progs = .{
     .tty_settings = @import("progs/tty_settings.zig"),
     .tput = @import("progs/tput.zig"),
     .helpers = @import("progs/helpers.zig"),
+    .tset = @import("progs/tset.zig"),
+    .reset_cmd = @import("progs/reset_cmd.zig"),
 };
 
 pub const base = .{
@@ -154,6 +160,15 @@ test "wave 7 modules are reachable from the root" {
     std.testing.refAllDecls(base.pad);
     std.testing.refAllDecls(progs.tput);
     std.testing.refAllDecls(progs.helpers);
+}
+
+test "wave 8 modules are reachable from the root" {
+    std.testing.refAllDecls(input.tries);
+    std.testing.refAllDecls(tty.clear);
+    std.testing.refAllDecls(tty.screen);
+    std.testing.refAllDecls(tty.hashmap);
+    std.testing.refAllDecls(progs.tset);
+    std.testing.refAllDecls(progs.reset_cmd);
 }
 
 test "build options are exported" {

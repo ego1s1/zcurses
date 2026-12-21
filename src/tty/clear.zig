@@ -294,8 +294,10 @@ test "blank cells are written when no clear capability exists" {
 
     try clearScreen(&em, .{}, curscr, line.blankCell());
 
-    // Home, six blanks (the third wraps), home again.
-    try testing.expectEqualStrings("\x1b[1;1H      \x1b[1;1H", writer.buffered());
+    // Home, five blanks (the third wraps), home again. The bottom-right
+    // corner cell is not emitted: with automargin on and no insert or
+    // am-suppression caps, C PutCharLR writes nothing there.
+    try testing.expectEqualStrings("\x1b[1;1H     \x1b[1;1H", writer.buffered());
     try expectBlank(curscr);
 }
 
