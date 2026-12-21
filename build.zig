@@ -50,21 +50,58 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // The C ABI shim is the root of the ncursesw-compatible library. Every
+    // symbol it exports today is a stub; see src/cabi.zig.
+    const cabi_mod = b.createModule(.{
+        .root_source_file = b.path("src/cabi.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     const static_lib = b.addLibrary(.{
-        .name = "zcurses",
+        .name = "ncursesw",
         .linkage = .static,
-        .root_module = mod,
+        .root_module = cabi_mod,
         .version = version,
     });
     b.installArtifact(static_lib);
 
     const dynamic_lib = b.addLibrary(.{
-        .name = "zcurses",
+        .name = "ncursesw",
         .linkage = .dynamic,
-        .root_module = mod,
+        .root_module = cabi_mod,
         .version = version,
     });
+    if (target.result.os.tag == .macos) {
+        // Match the conventional ncursesw install name so programs link
+        // against libncursesw.6.dylib (the symlink installed next to the
+        // versioned file) instead of the unversioned name.
+        dynamic_lib.install_name = "@rpath/libncursesw.6.dylib";
+    }
     b.installArtifact(dynamic_lib);
+
+    // Public headers: term.h is generated above, the rest are vendored from
+    // the C ncurses 6.4 build so applications compile against the same API.
+    for ([_][]const u8{ "curses.h", "ncurses_dll.h", "unctrl.h" }) |header| {
+        const install_header = b.addInstallHeaderFile(b.path(b.fmt("include/{s}", .{header})), header);
+        b.getInstallStep().dependOn(&install_header.step);
+    }
+
+    // pkgconfig file and ncursesw6-config script. Both are relocatable, so
+    // they are installed verbatim instead of being substituted per prefix.
+    const install_pc = b.addInstallFileWithDir(
+        b.path("misc/ncursesw6.pc.in"),
+        .{ .custom = "lib/pkgconfig" },
+        "ncursesw6.pc",
+    );
+    b.getInstallStep().dependOn(&install_pc.step);
+
+    const install_config = b.addInstallFileWithDir(
+        b.path("misc/ncursesw6-config.in"),
+        .bin,
+        "ncursesw6-config",
+    );
+    b.getInstallStep().dependOn(&install_config.step);
 
     const exe = b.addExecutable(.{
         .name = "zcurses",
@@ -95,6 +132,11 @@ pub fn build(b: *std.Build) void {
     });
     const run_exe_tests = b.addRunArtifact(exe_tests);
 
+    const cabi_tests = b.addTest(.{
+        .root_module = cabi_mod,
+    });
+    const run_cabi_tests = b.addRunArtifact(cabi_tests);
+
     const harness_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("test/harness.zig"),
@@ -114,9 +156,29 @@ pub fn build(b: *std.Build) void {
     });
     const run_caps_gen_tests = b.addRunArtifact(caps_gen_tests);
 
+    // Symbol diff gate: every function exported by the shim must exist in the
+    // measured system ncursesw baseline, and stubs are counted separately.
+    const diff_step = b.step("symbol-diff", "Diff shim exports against the system ncursesw baseline");
+    const diff_cmd = addSymbolDiff(b, dynamic_lib);
+    diff_step.dependOn(&diff_cmd.step);
+
+    const diff_quiet = addSymbolDiff(b, dynamic_lib);
+    diff_quiet.addArg("--list");
+    diff_quiet.addArg("none");
+
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
+    test_step.dependOn(&run_cabi_tests.step);
     test_step.dependOn(&run_harness_tests.step);
     test_step.dependOn(&run_caps_gen_tests.step);
+    test_step.dependOn(&diff_quiet.step);
+}
+
+fn addSymbolDiff(b: *std.Build, lib: *std.Build.Step.Compile) *std.Build.Step.Run {
+    const cmd = b.addSystemCommand(&.{"python3"});
+    cmd.addFileArg(b.path("tools/symbol_diff.py"));
+    cmd.addArg("--lib");
+    cmd.addFileArg(lib.getEmittedBin());
+    return cmd;
 }

@@ -1,0 +1,50 @@
+#!/bin/sh
+# ncursesw6-config for the zcurses ncursesw-compatible library.
+#
+# Minimal replacement for ncurses-config(1). It is relocatable: the install
+# prefix is derived from this script's own location (<prefix>/bin), so the
+# same file works from any prefix without substitution at build time.
+set -eu
+
+prefix=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+exec_prefix=$prefix
+includedir=$prefix/include
+libdir=$prefix/lib
+version=6.4.0
+abi_version=6
+
+usage() {
+    cat <<EOF
+Usage: ncursesw6-config [OPTION]...
+
+Options:
+  --prefix        print the install prefix
+  --exec-prefix   print the executable prefix
+  --includedir    print the include directory
+  --libdir        print the library directory
+  --version       print the ncurses version
+  --abi-version   print the shared library ABI version
+  --cflags        print the compiler flags
+  --libs          print the linker flags
+EOF
+}
+
+if [ $# -eq 0 ]; then
+    usage >&2
+    exit 1
+fi
+
+for option in "$@"; do
+    case $option in
+        --prefix) echo "$prefix" ;;
+        --exec-prefix) echo "$exec_prefix" ;;
+        --includedir) echo "$includedir" ;;
+        --libdir) echo "$libdir" ;;
+        --version) echo "$version" ;;
+        --abi-version) echo "$abi_version" ;;
+        --cflags) echo "-I$includedir" ;;
+        --libs) echo "-L$libdir -lncursesw" ;;
+        --help) usage ;;
+        *) usage >&2; exit 1 ;;
+    esac
+done
