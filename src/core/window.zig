@@ -56,6 +56,8 @@ pub const Window = struct {
     begy: line.NCURSES_SIZE_T = 0,
     begx: line.NCURSES_SIZE_T = 0,
     flags: u16 = 0,
+    /// C win->_scroll: set by scrollok, gates wscrl.
+    scroll_ok: bool = false,
     /// Owned or borrowed row ownership; never inferred from flags.
     ownership: Ownership,
     /// Intrusive list links owned by the SCREEN registry.
@@ -114,6 +116,16 @@ pub const Window = struct {
             .owned => false,
             .subwindow => true,
         };
+    }
+
+    /// C scrollok(win, bf): allow or forbid scrolling in this window.
+    pub fn scrollok(self: *Window, enable: bool) void {
+        self.scroll_ok = enable;
+    }
+
+    /// C is_scrollok(win): whether scrolling is allowed.
+    pub fn isScrollok(self: *const Window) bool {
+        return self.scroll_ok;
     }
 
     /// C wtouchln(win, y, n, changed): mark `n` rows starting at `y` changed
