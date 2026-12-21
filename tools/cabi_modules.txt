@@ -3,3 +3,4 @@
 # block in src/cabi.zig so its `export fn` symbols are analyzed and linked.
 cabi/lifecycle.zig
 cabi/color.zig
+cabi/windows.zig
