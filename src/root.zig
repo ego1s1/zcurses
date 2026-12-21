@@ -19,6 +19,13 @@ pub const core = .{
     .mb = @import("core/mb.zig"),
     .trace = @import("core/trace.zig"),
     .visbuf = @import("core/visbuf.zig"),
+    .scrfile = @import("core/scrfile.zig"),
+};
+
+pub const input = .{
+    .fifo = @import("input/fifo.zig"),
+    .getch = @import("input/getch.zig"),
+    .getstr = @import("input/getstr.zig"),
 };
 
 pub const tty = .{
@@ -26,10 +33,18 @@ pub const tty = .{
     .cost = @import("tty/cost.zig"),
     .mvcur = @import("tty/mvcur.zig"),
     .vidattr = @import("tty/vidattr.zig"),
+    .putchar = @import("tty/putchar.zig"),
+    .transform = @import("tty/transform.zig"),
+    .update = @import("tty/update.zig"),
 };
 
 pub const progs = .{
     .tic = @import("progs/tic.zig"),
+    .captoinfo = @import("progs/captoinfo.zig"),
+    .toe = @import("progs/toe.zig"),
+    .clear = @import("progs/clear.zig"),
+    .tabs = @import("progs/tabs.zig"),
+    .tty_settings = @import("progs/tty_settings.zig"),
 };
 
 pub const base = .{
@@ -48,6 +63,7 @@ pub const tinfo = .{
     .setup = @import("tinfo/setup.zig"),
     .tparm = @import("tinfo/tparm.zig"),
     .tputs = @import("tinfo/tputs.zig"),
+    .termcap_shim = @import("tinfo/termcap_shim.zig"),
 };
 
 pub const gen = .{
@@ -105,6 +121,22 @@ test "wave 5 modules are reachable from the root" {
     std.testing.refAllDecls(tty.mvcur);
     std.testing.refAllDecls(tty.vidattr);
     std.testing.refAllDecls(progs.tic);
+}
+
+test "wave 6 modules are reachable from the root" {
+    std.testing.refAllDecls(core.scrfile);
+    std.testing.refAllDecls(input.fifo);
+    std.testing.refAllDecls(input.getch);
+    std.testing.refAllDecls(input.getstr);
+    std.testing.refAllDecls(tty.putchar);
+    std.testing.refAllDecls(tty.transform);
+    std.testing.refAllDecls(tty.update);
+    std.testing.refAllDecls(tinfo.termcap_shim);
+    std.testing.refAllDecls(progs.captoinfo);
+    std.testing.refAllDecls(progs.toe);
+    std.testing.refAllDecls(progs.clear);
+    std.testing.refAllDecls(progs.tabs);
+    std.testing.refAllDecls(progs.tty_settings);
 }
 
 test "build options are exported" {
