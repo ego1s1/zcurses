@@ -65,7 +65,7 @@ fn stubAttr() callconv(.c) attr_t {
 
 // One @export per stub symbol. tools/symbol_diff.py reads this table.
 comptime {
-    // int: 71 symbols
+    // int: 57 symbols
     @export(&stubInt, .{ .name = "assume_default_colors" });
     @export(&stubInt, .{ .name = "curs_set" });
     @export(&stubInt, .{ .name = "def_prog_mode" });
@@ -75,12 +75,8 @@ comptime {
     @export(&stubInt, .{ .name = "extended_color_content" });
     @export(&stubInt, .{ .name = "extended_pair_content" });
     @export(&stubInt, .{ .name = "extended_slk_color" });
-    @export(&stubInt, .{ .name = "getcchar" });
     @export(&stubInt, .{ .name = "init_extended_color" });
     @export(&stubInt, .{ .name = "init_extended_pair" });
-    @export(&stubInt, .{ .name = "ins_nwstr" });
-    @export(&stubInt, .{ .name = "ins_wch" });
-    @export(&stubInt, .{ .name = "ins_wstr" });
     @export(&stubInt, .{ .name = "insertln" });
     @export(&stubInt, .{ .name = "intrflush" });
     @export(&stubInt, .{ .name = "killwchar" });
@@ -89,15 +85,9 @@ comptime {
     @export(&stubInt, .{ .name = "mvgetch" });
     @export(&stubInt, .{ .name = "mvgetnstr" });
     @export(&stubInt, .{ .name = "mvgetstr" });
-    @export(&stubInt, .{ .name = "mvins_nwstr" });
-    @export(&stubInt, .{ .name = "mvins_wch" });
-    @export(&stubInt, .{ .name = "mvins_wstr" });
     @export(&stubInt, .{ .name = "mvwgetch" });
     @export(&stubInt, .{ .name = "mvwgetnstr" });
     @export(&stubInt, .{ .name = "mvwgetstr" });
-    @export(&stubInt, .{ .name = "mvwins_nwstr" });
-    @export(&stubInt, .{ .name = "mvwins_wch" });
-    @export(&stubInt, .{ .name = "mvwins_wstr" });
     @export(&stubInt, .{ .name = "redrawwin" });
     @export(&stubInt, .{ .name = "reset_prog_mode" });
     @export(&stubInt, .{ .name = "reset_shell_mode" });
@@ -106,7 +96,6 @@ comptime {
     @export(&stubInt, .{ .name = "savetty" });
     @export(&stubInt, .{ .name = "scrl" });
     @export(&stubInt, .{ .name = "set_tabsize" });
-    @export(&stubInt, .{ .name = "setcchar" });
     @export(&stubInt, .{ .name = "setscrreg" });
     @export(&stubInt, .{ .name = "slk_attr_off" });
     @export(&stubInt, .{ .name = "slk_attr_on" });
@@ -132,9 +121,6 @@ comptime {
     @export(&stubInt, .{ .name = "wdeleteln" });
     @export(&stubInt, .{ .name = "wgetdelay" });
     @export(&stubInt, .{ .name = "wgetscrreg" });
-    @export(&stubInt, .{ .name = "wins_nwstr" });
-    @export(&stubInt, .{ .name = "wins_wch" });
-    @export(&stubInt, .{ .name = "wins_wstr" });
     @export(&stubInt, .{ .name = "winsertln" });
     @export(&stubInt, .{ .name = "wsetscrreg" });
     // bool: 1 symbols
@@ -171,6 +157,7 @@ comptime {
         _ = @import("cabi/misc.zig");
         _ = @import("cabi/terminfo.zig");
         _ = @import("cabi/printscan.zig");
+        _ = @import("cabi/wideins.zig");
     }
 }
 

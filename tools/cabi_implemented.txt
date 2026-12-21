@@ -350,3 +350,17 @@ wechochar
 echochar
 wecho_wchar
 echo_wchar
+ins_wch
+ins_wstr
+ins_nwstr
+wins_wch
+wins_wstr
+wins_nwstr
+mvins_wch
+mvins_wstr
+mvins_nwstr
+mvwins_wch
+mvwins_wstr
+mvwins_nwstr
+setcchar
+getcchar
