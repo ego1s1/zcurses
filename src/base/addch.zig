@@ -1,6 +1,6 @@
-//! Virtual-screen output primitives: waddch, waddnstr and waddchnstr.
-//! Mirrors ncurses/base/lib_addch.c (the narrow waddch_literal core path and
-//! waddch_nosync) and ncurses/base/lib_addstr.c.
+//! Virtual-screen output primitives: waddch, wadd_wch, waddnstr and
+//! waddchnstr. Mirrors ncurses/base/lib_addch.c (waddch_literal with the wide
+//! placement rules, and waddch_nosync) and ncurses/base/lib_addstr.c.
 //!
 //! These are pure buffer edits: cells are written into the merged WINDOW's
 //! ldat rows and the changed range is recorded through the line model
@@ -12,11 +12,13 @@
 //! background and pair 0, which is exactly what this module assumes:
 //! render() is an identity under those defaults and fills use blankCell().
 //!
-//! Only narrow byte cells are handled. Wide characters, combining sequences
-//! and multibyte decoding are PR-012/PR-035.
+//! wadd_wch takes a cchar_t cell and a width policy (C `_nc_wacs_width`), so a
+//! wide character is stored as a base cell plus tagged continuation cells and
+//! a combining mark is appended to the preceding spacing cell.
 
 const std = @import("std");
 const attr = @import("../core/attr.zig");
+const cchar = @import("../core/cchar.zig");
 const cell = @import("../core/cell.zig");
 const line = @import("../core/line.zig");
 const window = @import("../core/window.zig");
@@ -24,14 +26,24 @@ const ops = @import("ops.zig");
 
 pub const chtype = cell.chtype;
 
+/// Display-width policy for one wide character (C `_nc_wacs_width`). The
+/// merged cchar code takes the same function type.
+pub const WidthFn = cchar.WidthFn;
+
+/// Width policy for the narrow byte path: every character is one column.
+/// Byte input has no combining marks, so nothing can be zero width.
+pub fn narrowWidth(ch: cell.wchar_t) c_int {
+    _ = ch;
+    return 1;
+}
+
 /// TABSIZE default from ncurses.
 pub const tabsize: usize = 8;
 
-/// Failures of the narrow add path. `OutOfBounds` is C's failed
-/// CHECK_POSITION (ERR), `CannotScroll` is C's wrap or newline at the bottom
-/// of the window with scrollok false, and `WideNotSupported` marks input that
-/// needs the wide path landing in a later PR.
-pub const AddError = error{ OutOfBounds, CannotScroll, WideNotSupported };
+/// Failures of the add path. `OutOfBounds` is C's failed CHECK_POSITION or a
+/// wide character that cannot fit on a line (ERR), and `CannotScroll` is C's
+/// wrap or newline at the bottom of the window with scrollok false.
+pub const AddError = error{ OutOfBounds, CannotScroll };
 
 // ---------------------------------------------------------------------------
 // Changed-range bookkeeping (curses.priv.h CHANGED_CELL/CHANGED_RANGE/
@@ -109,15 +121,6 @@ pub fn render(win: *const window.Window, ch: cell.NCURSES_CH_T) cell.NCURSES_CH_
     return ch;
 }
 
-/// The first wide character of a cell as a narrow byte, or an error when the
-/// cell needs the wide path.
-fn narrowByte(ch: cell.NCURSES_CH_T) AddError!u8 {
-    if (ch.chars[1] != 0) return error.WideNotSupported;
-    const wc = ch.chars[0];
-    if (wc < 0 or wc > 0xFF) return error.WideNotSupported;
-    return @intCast(wc);
-}
-
 fn positionLegal(win: *const window.Window) bool {
     return win.maxy >= 0 and win.maxx >= 0 and
         win.cury >= 0 and win.curx >= 0 and
@@ -157,22 +160,126 @@ fn wrapToNextLine(win: *window.Window) AddError!void {
     win.curx = 0;
 }
 
-/// C waddch_literal for a one-column character.
+/// C waddch_literal for the narrow byte path: one column per cell.
 pub fn waddchLiteral(win: *window.Window, ch: cell.NCURSES_CH_T) AddError!void {
+    return waddchLiteralWidth(win, ch, narrowWidth);
+}
+
+/// C waddch_literal: place a cell at the cursor. A zero-width character is
+/// appended to the previous spacing cell, a multi-column character is stored
+/// as a base cell plus tagged continuation cells (wrapping first when it does
+/// not fit), and everything else takes one column.
+pub fn waddchLiteralWidth(
+    win: *window.Window,
+    ch: cell.NCURSES_CH_T,
+    width: WidthFn,
+) AddError!void {
     if (!positionLegal(win)) return error.OutOfBounds;
 
+    var x: usize = @intCast(win.curx);
     const y: usize = @intCast(win.cury);
-    const x: usize = @intCast(win.curx);
-    const row = &win.line[y];
+    const maxx: usize = @intCast(win.maxx);
 
-    changedCell(row, win.curx);
-    row.text[x] = render(win, ch);
+    const rendered = render(win, ch);
 
-    const next = x + 1;
-    if (next > @as(usize, @intCast(win.maxx))) {
-        return wrapToNextLine(win);
+    changedCell(&win.line[y], win.curx);
+
+    const len = width(rendered.chars[0]);
+    if (len == 0) {
+        // Non-spacing: append to the previous spacing cell and leave the
+        // cursor where it is (C's testwrapping with x unchanged).
+        appendNonSpacing(win, rendered);
+        return;
     }
-    win.curx = @intCast(next);
+
+    if (len > 1) {
+        const span: usize = @intCast(len);
+        // A character wider than the whole line cannot be stored.
+        if (span > maxx + 1) return error.OutOfBounds;
+
+        if (x + span > maxx + 1) {
+            // Fill the rest of the line and put the character on the next one.
+            const count = maxx + 1 - x;
+            try fillCells(win, count, width);
+            try wrapToNextLine(win);
+            x = @intCast(win.curx);
+        }
+
+        const row_y: usize = @intCast(win.cury);
+        // Cells orphaned by the new character become blanks first.
+        var i: usize = 0;
+        while (i < span) : (i += 1) {
+            if (cchar.isWidecBase(win.line[row_y].text[x + i])) break;
+            if (cchar.isWidecExt(win.line[row_y].text[x + i])) {
+                var j = i;
+                while (x + j <= maxx) : (j += 1) {
+                    if (!cchar.isWidecExt(win.line[row_y].text[x + j])) {
+                        try fillCells(win, j, width);
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+
+        // Store the base and its continuation cells.
+        i = 0;
+        while (i < span) : (i += 1) {
+            var value = rendered;
+            cchar.setWidecExt(&value, @intCast(i));
+            win.line[row_y].text[x] = value;
+            changedCell(&win.line[row_y], @intCast(x));
+            x += 1;
+        }
+
+        if (x > maxx) return wrapToNextLine(win);
+        win.curx = @intCast(x);
+        return;
+    }
+
+    // Single-column characters.
+    win.line[y].text[x] = rendered;
+    x += 1;
+    if (x > maxx) return wrapToNextLine(win);
+    win.curx = @intCast(x);
+}
+
+/// C waddch_literal's non-spacing branch: append the mark to the previous
+/// spacing cell, stepping back over the continuation cells of a wide
+/// character. At the left edge the last cell of the previous row is used.
+fn appendNonSpacing(win: *window.Window, ch: cell.NCURSES_CH_T) void {
+    const x: usize = @intCast(win.curx);
+    const y: usize = @intCast(win.cury);
+    var dst: *cell.NCURSES_CH_T = undefined;
+
+    if (x > 0 and y >= 0) {
+        var j = x - 1;
+        while (j > 0 and cchar.isWidecExt(win.line[y].text[j])) j -= 1;
+        dst = &win.line[y].text[j];
+    } else if (win.maxx >= 0 and y >= 1) {
+        dst = &win.line[y - 1].text[@intCast(win.maxx)];
+    } else {
+        return;
+    }
+
+    for (&dst.chars) |*slot| {
+        if (slot.* == 0) {
+            slot.* = ch.chars[0];
+            return;
+        }
+    }
+}
+
+/// C fill_cells: fill `count` cells with blanks, then restore the cursor.
+fn fillCells(win: *window.Window, count: usize, width: WidthFn) AddError!void {
+    const save_x = win.curx;
+    const save_y = win.cury;
+    var left = count;
+    while (left > 0) : (left -= 1) {
+        waddchLiteralWidth(win, line.blankCell(), width) catch break;
+    }
+    win.curx = save_x;
+    win.cury = save_y;
 }
 
 /// uctrl expansion of one byte, matching the generated ncurses unctrl table
@@ -217,15 +324,32 @@ pub fn unctrl(t: u8) Uctrl {
 /// handling otherwise (tab, newline, carriage return, backspace and unctrl
 /// expansion of the remaining bytes).
 pub fn waddchNosync(win: *window.Window, ch: cell.NCURSES_CH_T) AddError!void {
-    const byte = try narrowByte(ch);
+    return waddchNosyncWidth(win, ch, narrowWidth);
+}
+
+/// C waddch_nosync with a wide width policy. Cells whose first character is
+/// printable, alternate-charset, part of a wide grapheme or not representable
+/// as a byte take the literal path; the rest are carriage controls.
+pub fn waddchNosyncWidth(
+    win: *window.Window,
+    ch: cell.NCURSES_CH_T,
+    width: WidthFn,
+) AddError!void {
+    const wc = ch.chars[0];
+    const byte_ok = wc >= 0 and wc <= 0xFF;
+    const printable = byte_ok and std.ascii.isPrint(@intCast(wc)) and
+        !std.ascii.isControl(@intCast(wc));
 
     if ((ch.attr & attr.A_ALTCHARSET) != 0 or
-        (std.ascii.isPrint(byte) and !std.ascii.isControl(byte)))
+        printable or
+        ch.chars[1] != 0 or
+        !byte_ok)
     {
-        return waddchLiteral(win, ch);
+        return waddchLiteralWidth(win, ch, width);
     }
     if (!positionLegal(win)) return error.OutOfBounds;
 
+    const byte: u8 = @intCast(wc);
     switch (byte) {
         '\t' => try addTab(win, ch),
         '\n' => try addNewline(win),
@@ -292,6 +416,13 @@ fn addNewline(win: *window.Window) AddError!void {
 /// emits nothing until the terminal layer lands, so this is a buffer edit only.
 pub fn waddch(win: *window.Window, ch: chtype) AddError!void {
     return waddchNosync(win, cellFromCh(ch));
+}
+
+/// C wadd_wch: add a cchar_t cell, using `width` for its display width.
+/// A wide character is stored as a base cell and tagged continuation cells;
+/// a zero-width character is appended to the preceding spacing cell.
+pub fn waddWch(win: *window.Window, ch: cell.NCURSES_CH_T, width: WidthFn) AddError!void {
+    return waddchNosyncWidth(win, ch, width);
 }
 
 /// C waddnstr: add at most `n` bytes (all when negative), stopping at the
@@ -500,4 +631,115 @@ test "waddchnstr copies to the right edge without moving the cursor" {
     try expectCell(win, 1, 3, 'z');
     try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 1), win.line[1].firstchar);
     try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 3), win.line[1].lastchar);
+}
+
+/// A cell carrying `chars` and no attributes.
+fn wideCell(chars: []const cell.wchar_t) cell.NCURSES_CH_T {
+    var c = std.mem.zeroes(cell.NCURSES_CH_T);
+    for (chars, 0..) |wc, i| c.chars[i] = wc;
+    return c;
+}
+
+/// Deterministic wcwidth stand-in: combining marks are zero, CJK is two,
+/// everything else is one.
+fn testWidth(ch: cell.wchar_t) c_int {
+    if (ch == 0) return 0;
+    if (ch >= 0x0300 and ch <= 0x036f) return 0;
+    if (ch >= 0x4e00 and ch <= 0x9fff) return 2;
+    return 1;
+}
+
+test "a wide character occupies two cells with a tagged continuation" {
+    const win = try window.create(std.testing.allocator, 2, 4, 0, 0, 0);
+    defer window.destroy(win, std.testing.allocator);
+    win.untouch();
+
+    try waddWch(win, wideCell(&.{0x6F22}), testWidth);
+
+    const base = try win.getCell(0, 0);
+    try std.testing.expectEqual(@as(cell.wchar_t, 0x6F22), base.chars[0]);
+    try std.testing.expect(cchar.isWidecBase(base));
+    const ext = try win.getCell(0, 1);
+    try std.testing.expectEqual(@as(cell.wchar_t, 0x6F22), ext.chars[0]);
+    try std.testing.expect(cchar.isWidecExt(ext));
+    try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 2), win.curx);
+    // Both columns are marked changed.
+    try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 0), win.line[0].firstchar);
+    try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 1), win.line[0].lastchar);
+}
+
+test "a wide character at the last column wraps instead of overflowing" {
+    const win = try window.create(std.testing.allocator, 2, 4, 0, 0, 0);
+    defer window.destroy(win, std.testing.allocator);
+
+    try ops.wmove(win, 0, 3);
+    try waddWch(win, wideCell(&.{0x6F22}), testWidth);
+
+    // The last cell of the row is filled with a blank first, then the glyph
+    // starts at column 0 of the next row.
+    try expectCell(win, 0, 3, ' ');
+    const base = try win.getCell(1, 0);
+    try std.testing.expectEqual(@as(cell.wchar_t, 0x6F22), base.chars[0]);
+    try std.testing.expect(cchar.isWidecBase(base));
+    try std.testing.expect(cchar.isWidecExt(try win.getCell(1, 1)));
+    try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 1), win.cury);
+    try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 2), win.curx);
+}
+
+test "a wide character at the last row reports the scroll error" {
+    const win = try window.create(std.testing.allocator, 1, 4, 0, 0, 0);
+    defer window.destroy(win, std.testing.allocator);
+
+    try ops.wmove(win, 0, 3);
+    try std.testing.expectError(error.CannotScroll, waddWch(win, wideCell(&.{0x6F22}), testWidth));
+
+    // The remainder of the row was filled before the wrap failed.
+    try expectCell(win, 0, 3, ' ');
+    try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 3), win.curx);
+}
+
+test "a character wider than the line is rejected" {
+    const win = try window.create(std.testing.allocator, 1, 1, 0, 0, 0);
+    defer window.destroy(win, std.testing.allocator);
+
+    try std.testing.expectError(error.OutOfBounds, waddWch(win, wideCell(&.{0x6F22}), testWidth));
+}
+
+test "combining marks append to the previous spacing cell" {
+    const win = try window.create(std.testing.allocator, 2, 4, 0, 0, 0);
+    defer window.destroy(win, std.testing.allocator);
+
+    try waddWch(win, wideCell(&.{'e'}), testWidth);
+    try waddWch(win, wideCell(&.{0x0301}), testWidth);
+    var c = try win.getCell(0, 0);
+    try std.testing.expectEqual(@as(cell.wchar_t, 'e'), c.chars[0]);
+    try std.testing.expectEqual(@as(cell.wchar_t, 0x0301), c.chars[1]);
+    try std.testing.expectEqual(@as(cell.wchar_t, 0), c.chars[2]);
+    try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 1), win.curx);
+
+    // A wide base owns a continuation cell; the mark steps back over it.
+    try waddWch(win, wideCell(&.{0x6F22}), testWidth);
+    try waddWch(win, wideCell(&.{0x0302}), testWidth);
+    c = try win.getCell(0, 1);
+    try std.testing.expectEqual(@as(cell.wchar_t, 0x6F22), c.chars[0]);
+    try std.testing.expectEqual(@as(cell.wchar_t, 0x0302), c.chars[1]);
+    try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 3), win.curx);
+}
+
+test "a combining mark at the left edge lands on the previous row" {
+    const win = try window.create(std.testing.allocator, 2, 4, 0, 0, 0);
+    defer window.destroy(win, std.testing.allocator);
+
+    try ops.wmove(win, 0, 3);
+    try waddWch(win, wideCell(&.{'x'}), testWidth);
+    // The single column at the right edge wrapped to the next row.
+    try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 1), win.cury);
+    try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 0), win.curx);
+
+    try waddWch(win, wideCell(&.{0x0303}), testWidth);
+    const c = try win.getCell(0, 3);
+    try std.testing.expectEqual(@as(cell.wchar_t, 'x'), c.chars[0]);
+    try std.testing.expectEqual(@as(cell.wchar_t, 0x0303), c.chars[1]);
+    // The cursor did not move for the zero-width mark.
+    try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 0), win.curx);
 }
