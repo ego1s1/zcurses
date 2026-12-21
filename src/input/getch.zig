@@ -11,14 +11,17 @@ const std = @import("std");
 const fifo = @import("fifo.zig");
 const getstr = @import("getstr.zig");
 const options = @import("options.zig");
+const tries = @import("tries.zig");
 const screen = @import("../core/screen.zig");
 const window = @import("../core/window.zig");
 const Screen = screen.Screen;
 
 /// C KEY_MIN: the first function key code.
-pub const KEY_MIN: i32 = 0x101;
+pub const KEY_MIN: i32 = tries.KEY_MIN;
 /// C KEY_BACKSPACE: echoed as a plain backspace.
-pub const KEY_BACKSPACE: i32 = 0x107;
+pub const KEY_BACKSPACE: i32 = tries.KEY_BACKSPACE;
+/// C ESCDELAY: the default wait for the rest of a key sequence.
+pub const ESCDELAY: i32 = 1000;
 
 /// A source failure: a read error or a non-blocking descriptor.
 pub const ReadError = error{ ReadFailed, WouldBlock };
@@ -135,6 +138,14 @@ pub const Input = struct {
     refresh: ?Refresh = null,
     /// Echo accepted bytes; leave unset for a pad, which C never echoes.
     echo: ?EchoSink = null,
+    /// C win->_use_keypad: interpret input through `trie`. The merged WINDOW
+    /// has no keypad field, so the context carries it beside the delay state.
+    keypad: bool = false,
+    /// The key sequence trie from tries.initFromTermtype or define_key. The
+    /// merged SCREEN has no _keytry, so the context carries the pointer.
+    trie: ?*tries.Trie = null,
+    /// C ESCDELAY: milliseconds to wait for the rest of a key sequence.
+    escdelay: i32 = ESCDELAY,
 };
 
 /// A source failure, an exhausted source or an expired wait.
@@ -171,32 +182,93 @@ pub fn wgetch(input: *Input) GetchError!i32 {
 
     runRefresh(input);
 
-    // C: if (head == -1) { timed wait; fifo_push(); } ch = fifo_pull();
+    // C kgetch runs when win->_use_keypad is set; otherwise the plain byte
+    // path below applies. The merged WINDOW has no keypad flag and SCREEN has
+    // no _keytry, so the Input context carries both.
+    if (input.keypad and input.trie != null) {
+        return finish(input, try keypadKey(input));
+    }
+
     if (input.fifo.head < 0) {
-        // The timed branch waits on the source when notimeout, a window delay
-        // or a half-delay tick applies; queued bytes never wait.
-        switch (options.waitFor(input.window, sp, input.halfdelay)) {
-            .none => {},
-            .forever => {
-                if (!try input.source.waitReadable(-1)) return error.Timeout;
-            },
-            .millis => |millis| {
-                if (!try input.source.waitReadable(millis)) return error.Timeout;
-            },
-        }
+        // Queued bytes never wait.
+        try waitBeforeRead(input);
         const byte = try input.source.readByte() orelse return error.EndOfStream;
         // An empty ring always has room: head -1 implies tail 0.
         std.debug.assert(input.fifo.push(byte));
     }
     const ch: i32 = input.fifo.pull() orelse return error.EndOfStream;
+    return finish(input, ch);
+}
 
-    // C echoes before translating CR, so a carriage return still shows as
-    // itself while the returned value becomes a newline.
-    if (sp.echo) {
-        if (input.echo) |sink| echoKey(sink, ch);
+/// The wait before the first byte of a read: the timed branch applies when
+/// notimeout, a window delay or a half-delay tick is set.
+fn waitBeforeRead(input: *Input) GetchError!void {
+    switch (options.waitFor(input.window, input.screen, input.halfdelay)) {
+        .none => {},
+        .forever => {
+            if (!try input.source.waitReadable(-1)) return error.Timeout;
+        },
+        .millis => |millis| {
+            if (!try input.source.waitReadable(millis)) return error.Timeout;
+        },
+    }
+}
+
+/// C kgetch: walk the bytes from the FIFO and the source through the trie.
+/// Each byte after the first waits at most ESCDELAY (forever with notimeout)
+/// for the rest of the sequence. A terminal node consumes exactly its bytes
+/// and returns the keycode; with no match the first byte is returned and the
+/// rest stay queued uninterpreted.
+fn keypadKey(input: *Input) GetchError!i32 {
+    const trie = input.trie.?;
+
+    if (input.fifo.head < 0) {
+        try waitBeforeRead(input);
+        const byte = try input.source.readByte() orelse return error.EndOfStream;
+        std.debug.assert(input.fifo.push(byte));
     }
 
-    if (ch == '\r' and sp.nl) return '\n';
+    var node: u32 = tries.Trie.root;
+    while (true) {
+        if (!input.fifo.rawKeyInFifo()) {
+            const timeout: i32 = if (options.isNotimeout(input.window)) -1 else input.escdelay;
+            if (!try input.source.waitReadable(timeout)) break;
+            const byte = try input.source.readByte() orelse break;
+            std.debug.assert(input.fifo.push(byte));
+        }
+
+        const ch = input.fifo.peekByte() orelse break;
+        node = trie.step(node, ch) orelse break;
+        if (trie.value(node)) |keycode| {
+            consumePeeked(input.fifo);
+            return keycode;
+        }
+    }
+
+    // C kgetch: ch = fifo_pull(); peek = head. The bytes peeked while trying
+    // to match remain in the ring for the next call.
+    const ch: i32 = input.fifo.pull() orelse return error.EndOfStream;
+    input.fifo.peek = input.fifo.head;
+    return ch;
+}
+
+/// Drop the bytes a matched sequence consumed: C's `if (peek == tail)
+/// fifo_clear(); else head = peek;`.
+fn consumePeeked(ring: *fifo.Fifo) void {
+    if (ring.peek == ring.tail) {
+        ring.clear();
+    } else {
+        ring.head = ring.peek;
+    }
+}
+
+/// C echo and CR translation after a character is read. Echo comes first, so
+/// a carriage return still shows as itself while the value becomes a newline.
+fn finish(input: *Input, ch: i32) i32 {
+    if (input.screen.echo) {
+        if (input.echo) |sink| echoKey(sink, ch);
+    }
+    if (ch == '\r' and input.screen.nl) return '\n';
     return ch;
 }
 
@@ -537,4 +609,177 @@ test "fd source reads through std.posix.read" {
     try std.testing.expectEqual(@as(?u8, 'h'), try source.readByte());
     try std.testing.expectEqual(@as(?u8, 'i'), try source.readByte());
     try std.testing.expectEqual(@as(?u8, null), try source.readByte());
+}
+
+/// An Input in keypad mode over a scripted source and a trie.
+fn keypadInput(sp: *Screen, ring: *fifo.Fifo, script: *Script, trie: *tries.Trie) Input {
+    return .{
+        .screen = sp,
+        .fifo = ring,
+        .source = script.source(),
+        .window = sp.stdscr.?,
+        .keypad = true,
+        .trie = trie,
+    };
+}
+
+test "keypad decodes ESC bracket A to KEY_UP" {
+    const sp = try testScreen();
+    defer screen.delscreen(sp);
+    sp.raw = true;
+
+    var trie = try tries.Trie.init(std.testing.allocator);
+    defer trie.deinit();
+    try std.testing.expect(try trie.insert("\x1b[A", tries.KEY_UP));
+
+    var script = Script{ .bytes = "\x1b[A" };
+    var ring = fifo.Fifo{};
+    var input = keypadInput(sp, &ring, &script, &trie);
+
+    try std.testing.expectEqual(tries.KEY_UP, try wgetch(&input));
+    // A terminal node consumes exactly its bytes.
+    try std.testing.expectEqual(@as(i32, -1), ring.head);
+    try std.testing.expectError(error.EndOfStream, wgetch(&input));
+}
+
+test "a lone ESC returns after the ESCDELAY wait" {
+    const sp = try testScreen();
+    defer screen.delscreen(sp);
+    sp.raw = true;
+
+    var trie = try tries.Trie.init(std.testing.allocator);
+    defer trie.deinit();
+    try std.testing.expect(try trie.insert("\x1b[A", tries.KEY_UP));
+
+    var script = Script{ .bytes = "\x1b" };
+    var ring = fifo.Fifo{};
+    var input = keypadInput(sp, &ring, &script, &trie);
+
+    try std.testing.expectEqual(@as(i32, 27), try wgetch(&input));
+    try std.testing.expectEqual(@as(?i32, ESCDELAY), script.waited);
+
+    // ESC is no prefix of anything in this trie, so no delay is spent on it.
+    var plain_trie = try tries.Trie.init(std.testing.allocator);
+    defer plain_trie.deinit();
+    try std.testing.expect(try plain_trie.insert("x", tries.KEY_UP));
+
+    var second_script = Script{ .bytes = "\x1b" };
+    var second_ring = fifo.Fifo{};
+    var second = keypadInput(sp, &second_ring, &second_script, &plain_trie);
+    try std.testing.expectEqual(@as(i32, 27), try wgetch(&second));
+    try std.testing.expectEqual(@as(?i32, null), second_script.waited);
+}
+
+test "escdelay configures the sequence wait" {
+    const sp = try testScreen();
+    defer screen.delscreen(sp);
+    sp.raw = true;
+
+    var trie = try tries.Trie.init(std.testing.allocator);
+    defer trie.deinit();
+    try std.testing.expect(try trie.insert("\x1b[A", tries.KEY_UP));
+
+    var script = Script{ .bytes = "\x1b" };
+    var ring = fifo.Fifo{};
+    var input = keypadInput(sp, &ring, &script, &trie);
+    input.escdelay = 25;
+
+    try std.testing.expectEqual(@as(i32, 27), try wgetch(&input));
+    try std.testing.expectEqual(@as(?i32, 25), script.waited);
+}
+
+test "define_key decodes a custom sequence and overrides one" {
+    const sp = try testScreen();
+    defer screen.delscreen(sp);
+    sp.raw = true;
+
+    var trie = try tries.Trie.init(std.testing.allocator);
+    defer trie.deinit();
+    try std.testing.expect(try trie.insert("\x1b[A", tries.KEY_UP));
+    try std.testing.expect(try trie.defineKey("\x1b[Z", tries.KEY_F(1)));
+
+    var script = Script{ .bytes = "\x1b[Z" };
+    var ring = fifo.Fifo{};
+    var input = keypadInput(sp, &ring, &script, &trie);
+    try std.testing.expectEqual(tries.KEY_F(1), try wgetch(&input));
+
+    // Redefining an existing sequence takes over its terminal node.
+    try std.testing.expect(try trie.defineKey("\x1b[A", tries.KEY_DOWN));
+    var second_script = Script{ .bytes = "\x1b[A" };
+    var second_ring = fifo.Fifo{};
+    var second = keypadInput(sp, &second_ring, &second_script, &trie);
+    try std.testing.expectEqual(tries.KEY_DOWN, try wgetch(&second));
+}
+
+test "an incomplete sequence returns the first byte at end of input" {
+    const sp = try testScreen();
+    defer screen.delscreen(sp);
+    sp.raw = true;
+
+    var trie = try tries.Trie.init(std.testing.allocator);
+    defer trie.deinit();
+    try std.testing.expect(try trie.insert("\x1b[A", tries.KEY_UP));
+
+    var script = Script{ .bytes = "\x1b[" };
+    var ring = fifo.Fifo{};
+    var input = keypadInput(sp, &ring, &script, &trie);
+
+    try std.testing.expectEqual(@as(i32, 27), try wgetch(&input));
+    // The rest of the partial sequence stays queued for the next read.
+    try std.testing.expectEqual(@as(i32, '['), try wgetch(&input));
+    try std.testing.expectError(error.EndOfStream, wgetch(&input));
+}
+
+test "keypad off passes bytes through unchanged" {
+    const sp = try testScreen();
+    defer screen.delscreen(sp);
+    sp.raw = true;
+
+    var trie = try tries.Trie.init(std.testing.allocator);
+    defer trie.deinit();
+    try std.testing.expect(try trie.insert("\x1b[A", tries.KEY_UP));
+
+    var script = Script{ .bytes = "\x1b[A" };
+    var ring = fifo.Fifo{};
+    var input = Input{ .screen = sp, .fifo = &ring, .source = script.source(), .window = sp.stdscr.?, .trie = &trie };
+
+    try std.testing.expectEqual(@as(i32, 27), try wgetch(&input));
+    try std.testing.expectEqual(@as(i32, '['), try wgetch(&input));
+    try std.testing.expectEqual(@as(i32, 'A'), try wgetch(&input));
+}
+
+test "the walk stops at a terminal node before a longer sequence" {
+    const sp = try testScreen();
+    defer screen.delscreen(sp);
+    sp.raw = true;
+
+    var trie = try tries.Trie.init(std.testing.allocator);
+    defer trie.deinit();
+    try std.testing.expect(try trie.insert("\x1b[A", tries.KEY_UP));
+    try std.testing.expect(try trie.insert("\x1b[AB", tries.KEY_F(2)));
+
+    var script = Script{ .bytes = "\x1b[AB" };
+    var ring = fifo.Fifo{};
+    var input = keypadInput(sp, &ring, &script, &trie);
+
+    try std.testing.expectEqual(tries.KEY_UP, try wgetch(&input));
+    // B was not consumed by the shorter sequence.
+    try std.testing.expectEqual(@as(i32, 'B'), try wgetch(&input));
+}
+
+test "keypad mode keeps the wtimeout wait" {
+    const sp = try testScreen();
+    defer screen.delscreen(sp);
+    sp.raw = true;
+
+    var trie = try tries.Trie.init(std.testing.allocator);
+    defer trie.deinit();
+
+    var script = Script{ .bytes = "a", .readable = false };
+    var ring = fifo.Fifo{};
+    var input = keypadInput(sp, &ring, &script, &trie);
+    options.wtimeout(input.window, 100);
+
+    try std.testing.expectError(error.Timeout, wgetch(&input));
+    try std.testing.expectEqual(@as(?i32, 100), script.waited);
 }
