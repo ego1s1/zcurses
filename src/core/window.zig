@@ -1,7 +1,12 @@
-//! Owned WINDOW storage for ncurses.
+//! WINDOW storage for ncurses: owned windows and subwindow aliasing.
 //! Mirrors the opaque WINDOW layout from include/curses.h.in and curses.priv.h:
-//! cursor, maximum indices (size minus one), origin, flags, a parent back
-//! pointer slot for later subwindow aliasing, and allocator owned ldat rows.
+//! cursor, maximum indices (size minus one), origin, flags, parent/offset
+//! fields for subwindows, and ldat rows.
+//!
+//! A window's rows are either owned (allocated here) or borrowed from a
+//! parent window at a row/column offset (C _SUBWIN with _pary, _parx and
+//! _parent). `Ownership` records which, and every `line.Ldat` records whether
+//! its cell buffer is owned or borrowed, so a borrowed row can never be freed.
 //!
 //! Cell representation: rows store `cell.NCURSES_CH_T` (cchar_t, 28 bytes).
 //! The configured wide build sets NCURSES_CH_T to cchar_t, so storing cchar_t
@@ -23,8 +28,25 @@ pub const HASMOVED: u16 = 0x20;
 pub const WRAPPED: u16 = 0x40;
 
 pub const CellError = error{OutOfBounds};
+pub const TouchError = error{OutOfBounds};
 
-/// Owned window. Rows are `height` Ldat entries; `maxy` and `maxx` hold the
+/// Where a subwindow sits inside its parent (C _pary, _parx, _parent).
+pub const Subwindow = struct {
+    parent: *Window,
+    /// Row of the parent's first aliased row (C _pary).
+    pary: line.NCURSES_SIZE_T,
+    /// Column offset into every aliased parent row (C _parx).
+    parx: line.NCURSES_SIZE_T,
+};
+
+/// Row ownership of a window. An owned window holds allocator-owned ldat
+/// rows; a subwindow borrows parent row storage and only owns its row array.
+pub const Ownership = union(enum) {
+    owned,
+    subwindow: Subwindow,
+};
+
+/// A WINDOW. Rows are `height` Ldat entries; `maxy` and `maxx` hold the
 /// largest valid indices, which are size minus one.
 pub const Window = struct {
     cury: line.NCURSES_SIZE_T = 0,
@@ -34,12 +56,12 @@ pub const Window = struct {
     begy: line.NCURSES_SIZE_T = 0,
     begx: line.NCURSES_SIZE_T = 0,
     flags: u16 = 0,
-    /// Slot for the parent back pointer used by subwindow aliasing.
-    parent: ?*Window = null,
+    /// Owned or borrowed row ownership; never inferred from flags.
+    ownership: Ownership,
     /// Intrusive list links owned by the SCREEN registry.
     next: ?*Window = null,
     prev: ?*Window = null,
-    /// Owned ldat rows.
+    /// Ldat rows, owned or aliased per row `storage`.
     line: []line.Ldat,
 
     /// Number of rows (maxy + 1).
@@ -68,6 +90,87 @@ pub const Window = struct {
     pub fn setCell(self: *Window, y: usize, x: usize, value: cell.NCURSES_CH_T) CellError!void {
         if (!self.inBounds(y, x)) return error.OutOfBounds;
         self.line[y].text[x] = value;
+    }
+
+    /// The parent reference of a subwindow (C win->_parent), if any.
+    pub fn parentWindow(self: *const Window) ?*Window {
+        return switch (self.ownership) {
+            .owned => null,
+            .subwindow => |sub| sub.parent,
+        };
+    }
+
+    /// The parent offset record of a subwindow, if any.
+    pub fn subwindow(self: *const Window) ?Subwindow {
+        return switch (self.ownership) {
+            .owned => null,
+            .subwindow => |sub| sub,
+        };
+    }
+
+    /// Whether this window borrows its rows from a parent (C IS_SUBWIN).
+    pub fn isSubwindow(self: *const Window) bool {
+        return switch (self.ownership) {
+            .owned => false,
+            .subwindow => true,
+        };
+    }
+
+    /// C wtouchln(win, y, n, changed): mark `n` rows starting at `y` changed
+    /// (firstchar 0, lastchar maxx) or unchanged (both _NOCHANGE). The count
+    /// is clamped at the last row, like the C loop, but `y` past it is an
+    /// error (C ERR).
+    pub fn wtouchln(self: *Window, y: usize, n: usize, changed: bool) TouchError!void {
+        if (self.maxy < 0) return error.OutOfBounds;
+        const last: usize = @intCast(self.maxy);
+        if (y > last) return error.OutOfBounds;
+        var i = y;
+        const stop = y +| n;
+        while (i < stop and i <= last) : (i += 1) {
+            self.line[i].firstchar = if (changed) 0 else line.NOCHANGE;
+            self.line[i].lastchar = if (changed) self.maxx else line.NOCHANGE;
+        }
+    }
+
+    /// C touchline(win, y, n): mark `n` rows changed from `y`.
+    pub fn touchLine(self: *Window, y: usize, n: usize) TouchError!void {
+        return self.wtouchln(y, n, true);
+    }
+
+    /// Mark `n` rows unchanged from `y`.
+    pub fn untouchLine(self: *Window, y: usize, n: usize) TouchError!void {
+        return self.wtouchln(y, n, false);
+    }
+
+    /// C touchwin(win): mark every row changed.
+    pub fn touch(self: *Window) void {
+        for (self.line) |*row| {
+            row.firstchar = 0;
+            row.lastchar = self.maxx;
+        }
+    }
+
+    /// C untouchwin(win): mark every row unchanged.
+    pub fn untouch(self: *Window) void {
+        for (self.line) |*row| {
+            row.firstchar = line.NOCHANGE;
+            row.lastchar = line.NOCHANGE;
+        }
+    }
+
+    /// C is_linetouched(win, y): false out of range, true when the row's
+    /// firstchar is not _NOCHANGE.
+    pub fn isLineTouched(self: *const Window, y: usize) bool {
+        if (self.maxy < 0 or y > @as(usize, @intCast(self.maxy))) return false;
+        return self.line[y].firstchar != line.NOCHANGE;
+    }
+
+    /// C is_wintouched(win): whether any row is touched.
+    pub fn isTouched(self: *const Window) bool {
+        for (0..self.height()) |y| {
+            if (self.isLineTouched(y)) return true;
+        }
+        return false;
     }
 };
 
@@ -142,7 +245,7 @@ pub fn create(
         .begy = begy,
         .begx = begx,
         .flags = flags,
-        .parent = null,
+        .ownership = .owned,
         .next = null,
         .prev = null,
         .line = rows,
@@ -150,7 +253,94 @@ pub fn create(
     return win;
 }
 
-/// Free a window, its owned rows' cell buffers and its row array.
+/// Allocate a subwindow (C derwin): its rows alias `parent`'s rows starting
+/// at parent row `begy` and column `begx`. A zero count means the rest of the
+/// parent, as in C. The child owns only its row array; each row is borrowed.
+pub fn derwin(
+    parent: *Window,
+    allocator: std.mem.Allocator,
+    num_lines: usize,
+    num_columns: usize,
+    begy: i32,
+    begx: i32,
+) !*Window {
+    if (begy < 0 or begx < 0) return error.InvalidArgument;
+    const top: usize = @intCast(begy);
+    const left: usize = @intCast(begx);
+    const parent_height = parent.height();
+    const parent_width = parent.width();
+    if (top > parent_height or left > parent_width) return error.InvalidArgument;
+
+    const rows_count = if (num_lines == 0) parent_height - top else num_lines;
+    const cols_count = if (num_columns == 0) parent_width - left else num_columns;
+    if (rows_count == 0 or cols_count == 0) return error.InvalidArgument;
+    if (rows_count > parent_height - top or cols_count > parent_width - left) {
+        return error.InvalidArgument;
+    }
+
+    const abs_y = @as(i32, parent.begy) + begy;
+    const abs_x = @as(i32, parent.begx) + begx;
+    const size_max = std.math.maxInt(line.NCURSES_SIZE_T);
+    if (abs_y < 0 or abs_x < 0 or abs_y > size_max or abs_x > size_max) {
+        return error.InvalidOrigin;
+    }
+
+    var flags: u16 = SUBWIN;
+    if (parent.flags & ISPAD != 0) flags |= ISPAD;
+
+    const win = try allocator.create(Window);
+    errdefer allocator.destroy(win);
+
+    const rows = try allocator.alloc(line.Ldat, rows_count);
+    errdefer allocator.free(rows);
+
+    for (rows, 0..) |*row, i| {
+        const parent_row = parent.line[top + i].text;
+        row.* = line.Ldat.initBorrowed(parent_row[left..][0..cols_count], @intCast(i));
+    }
+
+    win.* = .{
+        .cury = 0,
+        .curx = 0,
+        .maxy = @intCast(rows_count - 1),
+        .maxx = @intCast(cols_count - 1),
+        .begy = @intCast(abs_y),
+        .begx = @intCast(abs_x),
+        .flags = flags,
+        .ownership = .{ .subwindow = .{
+            .parent = parent,
+            .pary = @intCast(top),
+            .parx = @intCast(left),
+        } },
+        .next = null,
+        .prev = null,
+        .line = rows,
+    };
+    return win;
+}
+
+/// Create a subwindow at absolute screen coordinates (C subwin), by
+/// translating them into offsets from `parent`'s origin and calling derwin.
+pub fn subwin(
+    parent: *Window,
+    allocator: std.mem.Allocator,
+    num_lines: usize,
+    num_columns: usize,
+    begy: i32,
+    begx: i32,
+) !*Window {
+    return derwin(
+        parent,
+        allocator,
+        num_lines,
+        num_columns,
+        begy - @as(i32, parent.begy),
+        begx - @as(i32, parent.begx),
+    );
+}
+
+/// Free a window, its owned rows' cell buffers and its row array. Borrowed
+/// rows are left untouched (C _nc_freewin only frees text for non-subwindows).
 pub fn destroy(self: *Window, allocator: std.mem.Allocator) void {
     for (self.line) |*row| row.deinit(allocator);
     allocator.free(self.line);
@@ -170,7 +360,8 @@ test "80 by 24 blank init" {
     try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 0), win.curx);
     try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 0), win.begy);
     try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 0), win.begx);
-    try std.testing.expectEqual(@as(?*Window, null), win.parent);
+    try std.testing.expectEqual(@as(?*Window, null), win.parentWindow());
+    try std.testing.expect(!win.isSubwindow());
 
     for (win.line, 0..) |row, y| {
         try std.testing.expectEqual(@as(usize, 24), row.text.len);
@@ -232,4 +423,164 @@ test "create rejects invalid dimensions and computeFlags matches makenew" {
         computeFlags(4, 80, 20, 0, 24, 80),
     );
     try std.testing.expectEqual(ENDLINE, computeFlags(4, 10, 0, 70, 24, 80));
+}
+
+fn charCell(ch: u8) cell.NCURSES_CH_T {
+    var c = line.blankCell();
+    c.chars[0] = ch;
+    return c;
+}
+
+test "subwin aliases parent rows and child writes are visible in the parent" {
+    const parent = try create(std.testing.allocator, 6, 8, 2, 3, 0);
+    defer destroy(parent, std.testing.allocator);
+
+    const child = try derwin(parent, std.testing.allocator, 3, 4, 1, 2);
+    defer destroy(child, std.testing.allocator);
+
+    try std.testing.expect(child.isSubwindow());
+    try std.testing.expectEqual(parent, child.parentWindow().?);
+    try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 1), child.subwindow().?.pary);
+    try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 2), child.subwindow().?.parx);
+    // Absolute origin is the parent's origin plus the offset.
+    try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 3), child.begy);
+    try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 5), child.begx);
+    try std.testing.expectEqual(SUBWIN, child.flags & SUBWIN);
+    try std.testing.expectEqual(@as(usize, 3), child.height());
+    try std.testing.expectEqual(@as(usize, 4), child.width());
+
+    // Each child row is the matching parent row offset by parx.
+    for (0..3) |i| {
+        try std.testing.expectEqual(parent.line[1 + i].text[2..6].ptr, child.line[i].text.ptr);
+        try std.testing.expectEqual(@as(usize, 4), child.line[i].text.len);
+        try std.testing.expectEqual(line.Storage.borrowed, child.line[i].storage);
+    }
+    for (parent.line) |row| {
+        try std.testing.expectEqual(line.Storage.owned, row.storage);
+    }
+
+    // A child write lands in the parent buffer and vice versa.
+    try child.setCell(1, 3, charCell('X'));
+    try std.testing.expectEqual(charCell('X'), try parent.getCell(2, 5));
+    try parent.setCell(1, 2, charCell('P'));
+    try std.testing.expectEqual(charCell('P'), try child.getCell(0, 0));
+
+    // The child's own indices bound it.
+    try std.testing.expectError(error.OutOfBounds, child.getCell(3, 0));
+    try std.testing.expectError(error.OutOfBounds, child.getCell(0, 4));
+    try std.testing.expectError(error.OutOfBounds, child.setCell(0, 4, line.blankCell()));
+}
+
+test "derwin rejects out of bounds requests and zero means remaining" {
+    const parent = try create(std.testing.allocator, 4, 5, 5, 7, 0);
+    defer destroy(parent, std.testing.allocator);
+
+    try std.testing.expectError(
+        error.InvalidArgument,
+        derwin(parent, std.testing.allocator, 5, 2, 0, 0),
+    );
+    try std.testing.expectError(
+        error.InvalidArgument,
+        derwin(parent, std.testing.allocator, 2, 6, 0, 0),
+    );
+    try std.testing.expectError(
+        error.InvalidArgument,
+        derwin(parent, std.testing.allocator, 2, 2, 3, 3),
+    );
+    try std.testing.expectError(
+        error.InvalidArgument,
+        derwin(parent, std.testing.allocator, 2, 2, -1, 0),
+    );
+    try std.testing.expectError(
+        error.InvalidArgument,
+        derwin(parent, std.testing.allocator, 2, 2, 0, -1),
+    );
+    // No rows or columns left after the offset is rejected like C's
+    // dimension_limit(0) check.
+    try std.testing.expectError(
+        error.InvalidArgument,
+        derwin(parent, std.testing.allocator, 0, 2, 4, 0),
+    );
+    try std.testing.expectError(
+        error.InvalidArgument,
+        derwin(parent, std.testing.allocator, 2, 0, 0, 5),
+    );
+
+    const full = try derwin(parent, std.testing.allocator, 0, 0, 1, 1);
+    defer destroy(full, std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 3), full.height());
+    try std.testing.expectEqual(@as(usize, 4), full.width());
+
+    // subwin takes absolute coordinates and translates them to offsets.
+    const sub = try subwin(parent, std.testing.allocator, 2, 2, 6, 8);
+    defer destroy(sub, std.testing.allocator);
+    try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 1), sub.subwindow().?.pary);
+    try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 1), sub.subwindow().?.parx);
+    try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 6), sub.begy);
+    try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 8), sub.begx);
+    try std.testing.expectError(
+        error.InvalidArgument,
+        subwin(parent, std.testing.allocator, 2, 2, 4, 8),
+    );
+}
+
+test "touch and untouch follow the firstchar lastchar model" {
+    const win = try create(std.testing.allocator, 4, 6, 0, 0, 0);
+    defer destroy(win, std.testing.allocator);
+
+    // A new window is fully changed.
+    try std.testing.expect(win.isTouched());
+    for (win.line) |row| {
+        try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 0), row.firstchar);
+        try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 5), row.lastchar);
+    }
+
+    win.untouch();
+    try std.testing.expect(!win.isTouched());
+    for (win.line) |row| {
+        try std.testing.expectEqual(line.NOCHANGE, row.firstchar);
+        try std.testing.expectEqual(line.NOCHANGE, row.lastchar);
+    }
+    try std.testing.expect(!win.isLineTouched(0));
+
+    try win.touchLine(1, 2);
+    try std.testing.expect(win.isLineTouched(1));
+    try std.testing.expect(win.isLineTouched(2));
+    try std.testing.expect(!win.isLineTouched(0));
+    try std.testing.expect(!win.isLineTouched(3));
+    try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 0), win.line[2].firstchar);
+    try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 5), win.line[2].lastchar);
+
+    // The count clamps at the last row.
+    win.untouch();
+    try win.touchLine(3, 10);
+    try std.testing.expect(win.isLineTouched(3));
+    try std.testing.expect(!win.isLineTouched(2));
+
+    try std.testing.expectError(error.OutOfBounds, win.touchLine(4, 1));
+    try std.testing.expectError(error.OutOfBounds, win.untouchLine(4, 1));
+
+    try win.untouchLine(1, 1);
+    try std.testing.expect(!win.isLineTouched(1));
+    // Out of range queries are false, never errors (C is_linetouched).
+    try std.testing.expect(!win.isLineTouched(4));
+}
+
+test "destroying a subwindow leaves the parent rows intact" {
+    const parent = try create(std.testing.allocator, 3, 3, 0, 0, 0);
+    defer destroy(parent, std.testing.allocator);
+    try parent.setCell(0, 0, charCell('A'));
+    try parent.setCell(2, 2, charCell('Z'));
+
+    const child = try derwin(parent, std.testing.allocator, 2, 2, 0, 0);
+    try child.setCell(1, 1, charCell('B'));
+    try std.testing.expectEqual(charCell('B'), try parent.getCell(1, 1));
+
+    // The testing allocator fails on a double free or a leak here.
+    destroy(child, std.testing.allocator);
+
+    try std.testing.expectEqual(charCell('A'), try parent.getCell(0, 0));
+    try std.testing.expectEqual(charCell('B'), try parent.getCell(1, 1));
+    try std.testing.expectEqual(charCell('Z'), try parent.getCell(2, 2));
+    try std.testing.expectEqual(@as(usize, 3), parent.line[0].text.len);
 }
