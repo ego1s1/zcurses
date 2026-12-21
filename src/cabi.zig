@@ -85,28 +85,15 @@ fn stubUnsigned() callconv(.c) c_uint {
 
 // One @export per stub symbol. tools/symbol_diff.py reads this table.
 comptime {
-    // int: 326 symbols
-    @export(&stubInt, .{ .name = "COLOR_PAIR" });
-    @export(&stubInt, .{ .name = "PAIR_NUMBER" });
+    // int: 251 symbols
     @export(&stubInt, .{ .name = "add_wch" });
     @export(&stubInt, .{ .name = "add_wchnstr" });
     @export(&stubInt, .{ .name = "add_wchstr" });
-    @export(&stubInt, .{ .name = "addch" });
     @export(&stubInt, .{ .name = "addchnstr" });
     @export(&stubInt, .{ .name = "addchstr" });
-    @export(&stubInt, .{ .name = "addnstr" });
     @export(&stubInt, .{ .name = "addnwstr" });
-    @export(&stubInt, .{ .name = "addstr" });
     @export(&stubInt, .{ .name = "addwstr" });
-    @export(&stubInt, .{ .name = "alloc_pair" });
     @export(&stubInt, .{ .name = "assume_default_colors" });
-    @export(&stubInt, .{ .name = "attr_get" });
-    @export(&stubInt, .{ .name = "attr_off" });
-    @export(&stubInt, .{ .name = "attr_on" });
-    @export(&stubInt, .{ .name = "attr_set" });
-    @export(&stubInt, .{ .name = "attroff" });
-    @export(&stubInt, .{ .name = "attron" });
-    @export(&stubInt, .{ .name = "attrset" });
     @export(&stubInt, .{ .name = "beep" });
     @export(&stubInt, .{ .name = "bkgd" });
     @export(&stubInt, .{ .name = "bkgrnd" });
@@ -115,11 +102,6 @@ comptime {
     @export(&stubInt, .{ .name = "box" });
     @export(&stubInt, .{ .name = "box_set" });
     @export(&stubInt, .{ .name = "chgat" });
-    @export(&stubInt, .{ .name = "clear" });
-    @export(&stubInt, .{ .name = "clearok" });
-    @export(&stubInt, .{ .name = "clrtobot" });
-    @export(&stubInt, .{ .name = "clrtoeol" });
-    @export(&stubInt, .{ .name = "color_content" });
     @export(&stubInt, .{ .name = "color_set" });
     @export(&stubInt, .{ .name = "copywin" });
     @export(&stubInt, .{ .name = "curs_set" });
@@ -127,20 +109,14 @@ comptime {
     @export(&stubInt, .{ .name = "def_shell_mode" });
     @export(&stubInt, .{ .name = "define_key" });
     @export(&stubInt, .{ .name = "delay_output" });
-    @export(&stubInt, .{ .name = "delch" });
     @export(&stubInt, .{ .name = "deleteln" });
-    @export(&stubInt, .{ .name = "delwin" });
-    @export(&stubInt, .{ .name = "doupdate" });
     @export(&stubInt, .{ .name = "echo_wchar" });
     @export(&stubInt, .{ .name = "echochar" });
-    @export(&stubInt, .{ .name = "erase" });
     @export(&stubInt, .{ .name = "erasewchar" });
     @export(&stubInt, .{ .name = "extended_color_content" });
     @export(&stubInt, .{ .name = "extended_pair_content" });
     @export(&stubInt, .{ .name = "extended_slk_color" });
-    @export(&stubInt, .{ .name = "find_pair" });
     @export(&stubInt, .{ .name = "flash" });
-    @export(&stubInt, .{ .name = "free_pair" });
     @export(&stubInt, .{ .name = "get_escdelay" });
     @export(&stubInt, .{ .name = "get_wch" });
     @export(&stubInt, .{ .name = "get_wstr" });
@@ -165,17 +141,13 @@ comptime {
     @export(&stubInt, .{ .name = "in_wchstr" });
     @export(&stubInt, .{ .name = "inchnstr" });
     @export(&stubInt, .{ .name = "inchstr" });
-    @export(&stubInt, .{ .name = "init_color" });
     @export(&stubInt, .{ .name = "init_extended_color" });
     @export(&stubInt, .{ .name = "init_extended_pair" });
-    @export(&stubInt, .{ .name = "init_pair" });
     @export(&stubInt, .{ .name = "innstr" });
     @export(&stubInt, .{ .name = "innwstr" });
     @export(&stubInt, .{ .name = "ins_nwstr" });
     @export(&stubInt, .{ .name = "ins_wch" });
     @export(&stubInt, .{ .name = "ins_wstr" });
-    @export(&stubInt, .{ .name = "insch" });
-    @export(&stubInt, .{ .name = "insdelln" });
     @export(&stubInt, .{ .name = "insertln" });
     @export(&stubInt, .{ .name = "insnstr" });
     @export(&stubInt, .{ .name = "insstr" });
@@ -185,22 +157,16 @@ comptime {
     @export(&stubInt, .{ .name = "key_defined" });
     @export(&stubInt, .{ .name = "keyok" });
     @export(&stubInt, .{ .name = "killwchar" });
-    @export(&stubInt, .{ .name = "leaveok" });
     @export(&stubInt, .{ .name = "mcprint" });
-    @export(&stubInt, .{ .name = "move" });
     @export(&stubInt, .{ .name = "mvadd_wch" });
     @export(&stubInt, .{ .name = "mvadd_wchnstr" });
     @export(&stubInt, .{ .name = "mvadd_wchstr" });
-    @export(&stubInt, .{ .name = "mvaddch" });
     @export(&stubInt, .{ .name = "mvaddchnstr" });
     @export(&stubInt, .{ .name = "mvaddchstr" });
-    @export(&stubInt, .{ .name = "mvaddnstr" });
     @export(&stubInt, .{ .name = "mvaddnwstr" });
-    @export(&stubInt, .{ .name = "mvaddstr" });
     @export(&stubInt, .{ .name = "mvaddwstr" });
     @export(&stubInt, .{ .name = "mvchgat" });
     @export(&stubInt, .{ .name = "mvcur" });
-    @export(&stubInt, .{ .name = "mvdelch" });
     @export(&stubInt, .{ .name = "mvderwin" });
     @export(&stubInt, .{ .name = "mvget_wch" });
     @export(&stubInt, .{ .name = "mvget_wstr" });
@@ -220,7 +186,6 @@ comptime {
     @export(&stubInt, .{ .name = "mvins_nwstr" });
     @export(&stubInt, .{ .name = "mvins_wch" });
     @export(&stubInt, .{ .name = "mvins_wstr" });
-    @export(&stubInt, .{ .name = "mvinsch" });
     @export(&stubInt, .{ .name = "mvinsnstr" });
     @export(&stubInt, .{ .name = "mvinsstr" });
     @export(&stubInt, .{ .name = "mvinstr" });
@@ -232,15 +197,11 @@ comptime {
     @export(&stubInt, .{ .name = "mvwadd_wch" });
     @export(&stubInt, .{ .name = "mvwadd_wchnstr" });
     @export(&stubInt, .{ .name = "mvwadd_wchstr" });
-    @export(&stubInt, .{ .name = "mvwaddch" });
     @export(&stubInt, .{ .name = "mvwaddchnstr" });
     @export(&stubInt, .{ .name = "mvwaddchstr" });
-    @export(&stubInt, .{ .name = "mvwaddnstr" });
     @export(&stubInt, .{ .name = "mvwaddnwstr" });
-    @export(&stubInt, .{ .name = "mvwaddstr" });
     @export(&stubInt, .{ .name = "mvwaddwstr" });
     @export(&stubInt, .{ .name = "mvwchgat" });
-    @export(&stubInt, .{ .name = "mvwdelch" });
     @export(&stubInt, .{ .name = "mvwget_wch" });
     @export(&stubInt, .{ .name = "mvwget_wstr" });
     @export(&stubInt, .{ .name = "mvwgetch" });
@@ -249,7 +210,6 @@ comptime {
     @export(&stubInt, .{ .name = "mvwgetstr" });
     @export(&stubInt, .{ .name = "mvwhline" });
     @export(&stubInt, .{ .name = "mvwhline_set" });
-    @export(&stubInt, .{ .name = "mvwin" });
     @export(&stubInt, .{ .name = "mvwin_wch" });
     @export(&stubInt, .{ .name = "mvwin_wchnstr" });
     @export(&stubInt, .{ .name = "mvwin_wchstr" });
@@ -260,7 +220,6 @@ comptime {
     @export(&stubInt, .{ .name = "mvwins_nwstr" });
     @export(&stubInt, .{ .name = "mvwins_wch" });
     @export(&stubInt, .{ .name = "mvwins_wstr" });
-    @export(&stubInt, .{ .name = "mvwinsch" });
     @export(&stubInt, .{ .name = "mvwinsnstr" });
     @export(&stubInt, .{ .name = "mvwinsstr" });
     @export(&stubInt, .{ .name = "mvwinstr" });
@@ -272,7 +231,6 @@ comptime {
     @export(&stubInt, .{ .name = "napms" });
     @export(&stubInt, .{ .name = "overlay" });
     @export(&stubInt, .{ .name = "overwrite" });
-    @export(&stubInt, .{ .name = "pair_content" });
     @export(&stubInt, .{ .name = "pecho_wchar" });
     @export(&stubInt, .{ .name = "pechochar" });
     @export(&stubInt, .{ .name = "pnoutrefresh" });
@@ -281,7 +239,6 @@ comptime {
     @export(&stubInt, .{ .name = "putp" });
     @export(&stubInt, .{ .name = "putwin" });
     @export(&stubInt, .{ .name = "redrawwin" });
-    @export(&stubInt, .{ .name = "refresh" });
     @export(&stubInt, .{ .name = "reset_prog_mode" });
     @export(&stubInt, .{ .name = "reset_shell_mode" });
     @export(&stubInt, .{ .name = "resetty" });
@@ -295,8 +252,6 @@ comptime {
     @export(&stubInt, .{ .name = "scr_restore" });
     @export(&stubInt, .{ .name = "scr_set" });
     @export(&stubInt, .{ .name = "scrl" });
-    @export(&stubInt, .{ .name = "scroll" });
-    @export(&stubInt, .{ .name = "scrollok" });
     @export(&stubInt, .{ .name = "set_escdelay" });
     @export(&stubInt, .{ .name = "set_tabsize" });
     @export(&stubInt, .{ .name = "setcchar" });
@@ -316,17 +271,11 @@ comptime {
     @export(&stubInt, .{ .name = "slk_set" });
     @export(&stubInt, .{ .name = "slk_touch" });
     @export(&stubInt, .{ .name = "slk_wset" });
-    @export(&stubInt, .{ .name = "standend" });
-    @export(&stubInt, .{ .name = "standout" });
-    @export(&stubInt, .{ .name = "start_color" });
     @export(&stubInt, .{ .name = "syncok" });
     @export(&stubInt, .{ .name = "tigetflag" });
     @export(&stubInt, .{ .name = "tigetnum" });
-    @export(&stubInt, .{ .name = "touchline" });
-    @export(&stubInt, .{ .name = "touchwin" });
     @export(&stubInt, .{ .name = "typeahead" });
     @export(&stubInt, .{ .name = "unget_wch" });
-    @export(&stubInt, .{ .name = "untouchwin" });
     @export(&stubInt, .{ .name = "use_default_colors" });
     @export(&stubInt, .{ .name = "use_extended_names" });
     @export(&stubInt, .{ .name = "use_legacy_coding" });
@@ -345,34 +294,19 @@ comptime {
     @export(&stubInt, .{ .name = "wadd_wch" });
     @export(&stubInt, .{ .name = "wadd_wchnstr" });
     @export(&stubInt, .{ .name = "wadd_wchstr" });
-    @export(&stubInt, .{ .name = "waddch" });
     @export(&stubInt, .{ .name = "waddchnstr" });
     @export(&stubInt, .{ .name = "waddchstr" });
-    @export(&stubInt, .{ .name = "waddnstr" });
     @export(&stubInt, .{ .name = "waddnwstr" });
-    @export(&stubInt, .{ .name = "waddstr" });
     @export(&stubInt, .{ .name = "waddwstr" });
-    @export(&stubInt, .{ .name = "wattr_get" });
-    @export(&stubInt, .{ .name = "wattr_off" });
-    @export(&stubInt, .{ .name = "wattr_on" });
-    @export(&stubInt, .{ .name = "wattr_set" });
-    @export(&stubInt, .{ .name = "wattroff" });
-    @export(&stubInt, .{ .name = "wattron" });
-    @export(&stubInt, .{ .name = "wattrset" });
     @export(&stubInt, .{ .name = "wbkgd" });
     @export(&stubInt, .{ .name = "wbkgrnd" });
     @export(&stubInt, .{ .name = "wborder" });
     @export(&stubInt, .{ .name = "wborder_set" });
     @export(&stubInt, .{ .name = "wchgat" });
-    @export(&stubInt, .{ .name = "wclear" });
-    @export(&stubInt, .{ .name = "wclrtobot" });
-    @export(&stubInt, .{ .name = "wclrtoeol" });
     @export(&stubInt, .{ .name = "wcolor_set" });
-    @export(&stubInt, .{ .name = "wdelch" });
     @export(&stubInt, .{ .name = "wdeleteln" });
     @export(&stubInt, .{ .name = "wecho_wchar" });
     @export(&stubInt, .{ .name = "wechochar" });
-    @export(&stubInt, .{ .name = "werase" });
     @export(&stubInt, .{ .name = "wget_wch" });
     @export(&stubInt, .{ .name = "wget_wstr" });
     @export(&stubInt, .{ .name = "wgetbkgrnd" });
@@ -391,30 +325,19 @@ comptime {
     @export(&stubInt, .{ .name = "wins_nwstr" });
     @export(&stubInt, .{ .name = "wins_wch" });
     @export(&stubInt, .{ .name = "wins_wstr" });
-    @export(&stubInt, .{ .name = "winsch" });
-    @export(&stubInt, .{ .name = "winsdelln" });
     @export(&stubInt, .{ .name = "winsertln" });
     @export(&stubInt, .{ .name = "winsnstr" });
     @export(&stubInt, .{ .name = "winsstr" });
     @export(&stubInt, .{ .name = "winstr" });
     @export(&stubInt, .{ .name = "winwstr" });
-    @export(&stubInt, .{ .name = "wmove" });
-    @export(&stubInt, .{ .name = "wnoutrefresh" });
     @export(&stubInt, .{ .name = "wprintw" });
-    @export(&stubInt, .{ .name = "wredrawln" });
-    @export(&stubInt, .{ .name = "wrefresh" });
     @export(&stubInt, .{ .name = "wresize" });
     @export(&stubInt, .{ .name = "wscanw" });
-    @export(&stubInt, .{ .name = "wscrl" });
     @export(&stubInt, .{ .name = "wsetscrreg" });
-    @export(&stubInt, .{ .name = "wstandend" });
-    @export(&stubInt, .{ .name = "wstandout" });
     @export(&stubInt, .{ .name = "wtouchln" });
     @export(&stubInt, .{ .name = "wvline" });
     @export(&stubInt, .{ .name = "wvline_set" });
-    // bool: 19 symbols
-    @export(&stubBool, .{ .name = "can_change_color" });
-    @export(&stubBool, .{ .name = "has_colors" });
+    // bool: 16 symbols
     @export(&stubBool, .{ .name = "has_ic" });
     @export(&stubBool, .{ .name = "has_il" });
     @export(&stubBool, .{ .name = "is_cleared" });
@@ -431,7 +354,6 @@ comptime {
     @export(&stubBool, .{ .name = "is_subwin" });
     @export(&stubBool, .{ .name = "is_syncok" });
     @export(&stubBool, .{ .name = "is_term_resized" });
-    @export(&stubBool, .{ .name = "is_wintouched" });
     // void: 17 symbols
     @export(&stubVoid, .{ .name = "bkgdset" });
     @export(&stubVoid, .{ .name = "bkgrndset" });
@@ -450,14 +372,10 @@ comptime {
     @export(&stubVoid, .{ .name = "wcursyncup" });
     @export(&stubVoid, .{ .name = "wsyncdown" });
     @export(&stubVoid, .{ .name = "wsyncup" });
-    // window: 8 symbols
-    @export(&stubWindow, .{ .name = "derwin" });
-    @export(&stubWindow, .{ .name = "dupwin" });
+    // window: 4 symbols
     @export(&stubWindow, .{ .name = "getwin" });
     @export(&stubWindow, .{ .name = "newpad" });
-    @export(&stubWindow, .{ .name = "newwin" });
     @export(&stubWindow, .{ .name = "subpad" });
-    @export(&stubWindow, .{ .name = "subwin" });
     @export(&stubWindow, .{ .name = "wgetparent" });
     // screen: 1 symbols
     @export(&stubScreen, .{ .name = "new_prescr" });
@@ -498,6 +416,8 @@ comptime {
 comptime {
     if (builtin.link_libc or builtin.os.tag.isDarwin()) {
         _ = @import("cabi/lifecycle.zig");
+        _ = @import("cabi/color.zig");
+        _ = @import("cabi/windows.zig");
         _ = @import("cabi/input.zig");
     }
 }
