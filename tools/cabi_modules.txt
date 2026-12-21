@@ -2,4 +2,5 @@
 # Paths are relative to src/. tools/gen_cabi.py imports each one in a comptime
 # block in src/cabi.zig so its `export fn` symbols are analyzed and linked.
 cabi/lifecycle.zig
+cabi/color.zig
 cabi/windows.zig
