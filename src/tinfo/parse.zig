@@ -1293,10 +1293,8 @@ fn appendCap(
     });
 }
 
-const CANCELLED_BOOLEAN: i8 = -2;
-
 const State = struct {
-    booleans: [tt.BOOLCOUNT]i8 = @splat(0),
+    booleans: [tt.BOOLCOUNT]tt.Boolean = @splat(tt.ABSENT_BOOLEAN),
     numbers: [tt.NUMCOUNT]i32 = @splat(tt.ABSENT_NUMERIC),
     strings: [tt.STRCOUNT]tt.String = @splat(tt.ABSENT_STRING),
 };
@@ -1312,8 +1310,8 @@ fn applyEntry(state: *State, entry: ParsedEntry) void {
         const target = cap.target orelse continue;
         switch (target.kind) {
             .boolean => switch (cap.value) {
-                .cancelled => state.booleans[target.index] = CANCELLED_BOOLEAN,
-                .boolean => state.booleans[target.index] = 1,
+                .cancelled => state.booleans[target.index] = tt.CANCELLED_BOOLEAN,
+                .boolean => state.booleans[target.index] = .on,
                 else => {},
             },
             .number => switch (cap.value) {
@@ -1333,12 +1331,11 @@ fn applyEntry(state: *State, entry: ParsedEntry) void {
 /// Port of `_nc_merge_entry`: values from `source` layer over `target`.
 fn mergeState(target: *State, source: *const State) void {
     for (0..tt.BOOLCOUNT) |i| {
-        if (target.booleans[i] != CANCELLED_BOOLEAN) {
-            const value = source.booleans[i];
-            if (value == CANCELLED_BOOLEAN) {
-                target.booleans[i] = 0;
-            } else if (value == 1) {
-                target.booleans[i] = 1;
+        if (target.booleans[i] != .cancelled) {
+            switch (source.booleans[i]) {
+                .cancelled => target.booleans[i] = .off,
+                .on => target.booleans[i] = .on,
+                else => {},
             }
         }
     }
@@ -1368,9 +1365,8 @@ fn stateToTermtype(state: *const State, names: []const u8) Termtype {
 
     var bool_count: usize = 0;
     for (0..tt.BOOLCOUNT) |i| {
-        const active = state.booleans[i] == 1;
-        result.booleans[i] = active;
-        if (active) bool_count = i + 1;
+        result.booleans[i] = state.booleans[i];
+        if (state.booleans[i].isTrue()) bool_count = i + 1;
     }
 
     var num_count: usize = 0;
@@ -1585,7 +1581,7 @@ test "parses capabilities, classification, escapes, use and tc resolution" {
     // colors comes from base-b where base-a has no value.
     try testing.expectEqual(@as(i32, 8), resolved.numbers[13]);
     // Boolean am inherited from base-a.
-    try testing.expect(resolved.booleans[1]);
+    try testing.expectEqual(tt.Boolean.on, resolved.booleans[1]);
     // Own cancellation wins over a value in a used entry.
     try expectStringTag(resolved.strings[10], .cancelled);
     // Directly parsed escapes on the using entry.
@@ -1601,6 +1597,38 @@ fn expectValueString(cap: *const SourceCap, expected: []const u8) !void {
         .string => |value| try testing.expectEqualStrings(expected, value),
         else => return error.TestExpectedStringValue,
     }
+}
+
+test "cancelled source booleans and absent defaults keep typed states" {
+    const source =
+        "base|base,\n" ++
+        "\tam,\n" ++
+        "cancel|base cancelled,\n" ++
+        "\tam@,\n" ++
+        "top|top,\n" ++
+        "\tam@, xenl,\n" ++
+        "child|child,\n" ++
+        "\tuse=cancel,\n";
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const entries = try parseSource(allocator, source);
+    var resolver = try Resolver.init(allocator, entries);
+
+    const base = try resolver.resolveName("base");
+    try testing.expectEqual(tt.Boolean.on, base.booleans[1]);
+    // A capability the source never mentions stays absent.
+    try testing.expectEqual(tt.Boolean.absent, base.booleans[4]);
+
+    const top = try resolver.resolveName("top");
+    // Own `@` cancellation survives resolution.
+    try testing.expectEqual(tt.Boolean.cancelled, top.booleans[1]);
+    try testing.expectEqual(tt.Boolean.on, top.booleans[4]);
+
+    // _nc_merge_entry turns a cancelled used boolean into FALSE.
+    const child = try resolver.resolveName("child");
+    try testing.expectEqual(tt.Boolean.off, child.booleans[1]);
 }
 
 test "later duplicate capabilities in one entry win" {
@@ -1707,9 +1735,9 @@ test "terminfo.src xterm-256color chain resolves like the compiled entry" {
     try testing.expectEqual(@as(i32, 65536), resolved.numbers[14]);
 
     // Booleans: auto_right_margin (am) and eat_newline_glitch (xenl).
-    try testing.expect(compiled.booleans[1]);
+    try testing.expectEqual(tt.Boolean.on, compiled.booleans[1]);
     try testing.expectEqual(compiled.booleans[1], resolved.booleans[1]);
-    try testing.expect(compiled.booleans[4]);
+    try testing.expectEqual(tt.Boolean.on, compiled.booleans[4]);
     try testing.expectEqual(compiled.booleans[4], resolved.booleans[4]);
 
     // Strings: cursor_address (cup) after escape decoding, clear_screen

@@ -209,7 +209,7 @@ pub fn writeEntry(entry: *const Termtype, out: []u8) WriteError![]const u8 {
 
     var boolmax: usize = 0;
     for (0..tt.BOOLCOUNT) |i| {
-        if (entry.booleans[i]) boolmax = i + 1;
+        if (entry.booleans[i].isTrue()) boolmax = i + 1;
     }
 
     var need_ints = false;
@@ -251,9 +251,9 @@ pub fn writeEntry(entry: *const Termtype, out: []u8) WriteError![]const u8 {
     try sink.byte(0);
 
     // ncurses writes standard booleans as TRUE/FALSE (1/0), regardless of
-    // any in-memory absent/cancelled state.
+    // any in-memory absent/cancelled state (write_entry.c).
     for (0..boolmax) |i| {
-        try sink.byte(if (entry.booleans[i]) 1 else 0);
+        try sink.byte(if (entry.booleans[i].isTrue()) 1 else 0);
     }
     try sink.padEven(namelen + boolmax);
 
@@ -322,8 +322,8 @@ test "system entries rewrite byte-identically" {
 
 test "synthetic MAGIC2 entry selects 32-bit magic and preserves sentinels" {
     var entry: Termtype = .{ .names = "synth|test" };
-    entry.booleans[0] = true;
-    entry.booleans[37] = true;
+    entry.booleans[0] = .on;
+    entry.booleans[37] = .on;
     entry.numbers[0] = 80;
     entry.numbers[1] = 70_000; // forces MAGIC2
     entry.numbers[2] = tt.CANCELLED_NUMERIC;
@@ -343,8 +343,8 @@ test "synthetic MAGIC2 entry selects 32-bit magic and preserves sentinels" {
     try testing.expectEqual(@as(usize, 38), parsed.bool_count);
     try testing.expectEqual(@as(usize, 3), parsed.num_count);
     try testing.expectEqual(@as(usize, 4), parsed.str_count);
-    try testing.expect(parsed.booleans[0]);
-    try testing.expect(parsed.booleans[37]);
+    try testing.expectEqual(tt.Boolean.on, parsed.booleans[0]);
+    try testing.expectEqual(tt.Boolean.on, parsed.booleans[37]);
     try testing.expectEqual(@as(i32, 80), parsed.numbers[0]);
     try testing.expectEqual(@as(i32, 70_000), parsed.numbers[1]);
     try testing.expectEqual(@as(i32, -2), parsed.numbers[2]);
@@ -354,9 +354,39 @@ test "synthetic MAGIC2 entry selects 32-bit magic and preserves sentinels" {
     try testing.expectEqualStrings("world", parsed.strings[3].bytes().?);
 }
 
+test "standard boolean sentinels round trip with C normalization" {
+    // TRUE, CANCELLED, ABSENT, FALSE, TRUE: a compiled entry as ncurses
+    // keeps it after reading raw signed-char boolean bytes.
+    const input = [_]u8{
+        // magic1, name_size 2, bool_count 5, num_count 0, str_count 0,
+        // str_size 0.
+        0x1a, 0x01, 0x02, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        't',  0,    1,    0xfe, 0xff, 0,    1,
+        0, // even_boundary(name_size + bool_count)
+    };
+
+    const parsed = try reader.parseEntry(&input);
+    try testing.expectEqual(tt.Boolean.on, parsed.booleans[0]);
+    try testing.expectEqual(tt.Boolean.cancelled, parsed.booleans[1]);
+    try testing.expectEqual(tt.Boolean.absent, parsed.booleans[2]);
+    try testing.expectEqual(tt.Boolean.off, parsed.booleans[3]);
+    try testing.expectEqual(tt.Boolean.on, parsed.booleans[4]);
+
+    var buf: [tt.MAX_ENTRY_SIZE2]u8 = undefined;
+    const out = try writeEntry(&parsed, &buf);
+
+    // write_entry.c writes TRUE only for exactly TRUE and FALSE for every
+    // other state, with boolmax at the last TRUE.
+    const expected = [_]u8{
+        0x1a, 0x01, 0x02, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        't',  0,    1,    0,    0,    0,    1,    0,
+    };
+    try testing.expectEqualSlices(u8, &expected, out);
+}
+
 test "trims counts to the last meaningful capability" {
     var entry: Termtype = .{ .names = "trim" };
-    entry.booleans[5] = true;
+    entry.booleans[5] = .on;
     entry.numbers[2] = -2; // cancelled still counts as written
     entry.strings[1] = .cancelled; // cancelled still counts as written
 
