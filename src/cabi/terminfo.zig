@@ -1149,7 +1149,7 @@ test "tiget queries resolve against the current screen" {
     try testing.expectEqual(cup, tigetstr("cursor_address").?);
     // Non-strings and unknown names are (char *)(-1); a found string that
     // is absent (rfi here) is NULL.
-    try testing.expectEqual(@as(usize, std.math.maxInt(usize)), @intFromPtr(tigetstr("smcup").?));
+    try testing.expectEqual(@as(?[*:0]u8, null), tigetstr("smcup"));
     try testing.expectEqual(@as(usize, std.math.maxInt(usize)), @intFromPtr(tigetstr("cols").?));
     try testing.expectEqual(@as(?[*:0]u8, null), tigetstr("rfi"));
     try testing.expectEqual(@as(usize, std.math.maxInt(usize)), @intFromPtr(tigetstr("zz-none").?));
