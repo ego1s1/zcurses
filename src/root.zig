@@ -26,6 +26,7 @@ pub const input = .{
     .fifo = @import("input/fifo.zig"),
     .getch = @import("input/getch.zig"),
     .getstr = @import("input/getstr.zig"),
+    .options = @import("input/options.zig"),
 };
 
 pub const tty = .{
@@ -36,6 +37,9 @@ pub const tty = .{
     .putchar = @import("tty/putchar.zig"),
     .transform = @import("tty/transform.zig"),
     .update = @import("tty/update.zig"),
+    .insdel_char = @import("tty/insdel_char.zig"),
+    .scrolln = @import("tty/scrolln.zig"),
+    .hardscroll = @import("tty/hardscroll.zig"),
 };
 
 pub const progs = .{
@@ -45,12 +49,15 @@ pub const progs = .{
     .clear = @import("progs/clear.zig"),
     .tabs = @import("progs/tabs.zig"),
     .tty_settings = @import("progs/tty_settings.zig"),
+    .tput = @import("progs/tput.zig"),
+    .helpers = @import("progs/helpers.zig"),
 };
 
 pub const base = .{
     .addch = @import("base/addch.zig"),
     .ops = @import("base/ops.zig"),
     .scroll = @import("base/scroll.zig"),
+    .pad = @import("base/pad.zig"),
 };
 
 pub const tinfo = .{
@@ -137,6 +144,16 @@ test "wave 6 modules are reachable from the root" {
     std.testing.refAllDecls(progs.clear);
     std.testing.refAllDecls(progs.tabs);
     std.testing.refAllDecls(progs.tty_settings);
+}
+
+test "wave 7 modules are reachable from the root" {
+    std.testing.refAllDecls(input.options);
+    std.testing.refAllDecls(tty.insdel_char);
+    std.testing.refAllDecls(tty.scrolln);
+    std.testing.refAllDecls(tty.hardscroll);
+    std.testing.refAllDecls(base.pad);
+    std.testing.refAllDecls(progs.tput);
+    std.testing.refAllDecls(progs.helpers);
 }
 
 test "build options are exported" {
