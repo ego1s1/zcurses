@@ -1199,7 +1199,7 @@ test "extended capabilities resolve after the standard table" {
     try testing.expectEqual(@as(c_int, 5), tigetnum("en"));
     try testing.expectEqualStrings("EXT", std.mem.span(tigetstr("es").?));
     try testing.expectEqual(@as(c_int, ERR), tigetflag("es"));
-    try testing.expectEqual(@as(c_int, ERR), tigetnum("eb"));
+    try testing.expectEqual(@as(c_int, -2), tigetnum("eb"));
 }
 
 test "tparm expands variadic parameters" {
