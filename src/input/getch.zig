@@ -1,8 +1,8 @@
 //! wgetch over an injected byte source.
-//! Mirrors the non-keypad, non-timeout paths of ncurses/base/lib_getch.c:
-//! interpreted bytes in the FIFO come back first, cooked mode fills the FIFO
-//! from an edited line, and otherwise one byte is read, echoed and CR is
-//! mapped to LF when the screen nl flag is set.
+//! Mirrors ncurses/base/lib_getch.c: interpreted bytes in the FIFO come back
+//! first, cooked mode fills the FIFO from an edited line, a window delay or
+//! half-delay tick times the wait for input, and otherwise one byte is read,
+//! echoed and CR is mapped to LF when the screen nl flag is set.
 //!
 //! The window is caller state here: refreshing before a blocking read and
 //! echoing bytes are injected callbacks, so pads simply pass no echo.
@@ -10,7 +10,9 @@
 const std = @import("std");
 const fifo = @import("fifo.zig");
 const getstr = @import("getstr.zig");
+const options = @import("options.zig");
 const screen = @import("../core/screen.zig");
+const window = @import("../core/window.zig");
 const Screen = screen.Screen;
 
 /// C KEY_MIN: the first function key code.
@@ -24,24 +26,39 @@ pub const ReadError = error{ ReadFailed, WouldBlock };
 /// One byte of input, or null at end of file.
 pub const ReadByteFn = *const fn (ctx: *anyopaque) ReadError!?u8;
 
-/// An injected byte source: the read function and its context pointer.
+/// One readiness step on a source: wait until a byte can be read or
+/// `timeout_ms` elapses. A negative timeout waits forever. Returns true when
+/// a byte is waiting and false when the wait timed out.
+pub const WaitFn = *const fn (ctx: *anyopaque, timeout_ms: i32) ReadError!bool;
+
+/// An injected byte source: the read function, an optional readiness wait
+/// and their context pointer.
 pub const ByteSource = struct {
     ctx: *anyopaque,
     readByteFn: ReadByteFn,
+    /// Leave unset for a source that blocks in readByte instead of waiting.
+    waitFn: ?WaitFn = null,
 
     /// The next input byte, or null at end of file.
     pub fn readByte(self: ByteSource) ReadError!?u8 {
         return self.readByteFn(self.ctx);
     }
+
+    /// Wait up to `timeout_ms` for a byte, forever when negative. A source
+    /// without a wait function reports readable immediately.
+    pub fn waitReadable(self: ByteSource, timeout_ms: i32) ReadError!bool {
+        if (self.waitFn) |wait| return wait(self.ctx, timeout_ms);
+        return true;
+    }
 };
 
-/// A byte source over a file descriptor, using std.posix.read.
+/// A byte source over a file descriptor, using std.posix.read and poll.
 pub const FdSource = struct {
     fd: std.posix.fd_t,
 
     /// The source view of this descriptor. The FdSource must outlive it.
     pub fn source(self: *FdSource) ByteSource {
-        return .{ .ctx = self, .readByteFn = readFdByte };
+        return .{ .ctx = self, .readByteFn = readFdByte, .waitFn = waitFdReadable };
     }
 
     fn readFdByte(ctx: *anyopaque) ReadError!?u8 {
@@ -53,6 +70,19 @@ pub const FdSource = struct {
         };
         if (count == 0) return null;
         return byte[0];
+    }
+
+    /// C _nc_timed_wait over poll: any descriptor activity, hangup included,
+    /// counts so the following read sees EOF or the error.
+    fn waitFdReadable(ctx: *anyopaque, timeout_ms: i32) ReadError!bool {
+        const self: *const FdSource = @ptrCast(@alignCast(ctx));
+        var fds = [1]std.posix.pollfd{.{
+            .fd = self.fd,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        const ready = std.posix.poll(&fds, timeout_ms) catch return error.ReadFailed;
+        return ready != 0;
     }
 };
 
@@ -92,22 +122,26 @@ pub fn echoKey(sink: EchoSink, ch: i32) void {
 }
 
 /// Everything wgetch needs from its caller: the screen flags, the pushback
-/// FIFO, the byte source and the window callbacks.
+/// FIFO, the byte source, the window delay state and the window callbacks.
 pub const Input = struct {
     screen: *Screen,
     fifo: *fifo.Fifo,
     source: ByteSource,
+    /// The window whose delay and notimeout state gates a timed wait.
+    window: *window.Window,
+    /// C SCREEN._cbreak half-delay tick, set by halfdelay(t).
+    halfdelay: options.HalfDelay = .{},
     /// Flush pending output before blocking (C recur_wrefresh).
     refresh: ?Refresh = null,
     /// Echo accepted bytes; leave unset for a pad, which C never echoes.
     echo: ?EchoSink = null,
 };
 
-/// A source failure or an exhausted source.
-pub const GetchError = ReadError || error{EndOfStream};
+/// A source failure, an exhausted source or an expired wait.
+pub const GetchError = ReadError || error{ EndOfStream, Timeout };
 
-/// C wgetch: return the next input byte as an int, or error.EndOfStream when
-/// the source is exhausted.
+/// C wgetch: return the next input byte as an int, error.Timeout when a
+/// timed wait expires, or error.EndOfStream when the source is exhausted.
 pub fn wgetch(input: *Input) GetchError!i32 {
     const sp = input.screen;
 
@@ -137,8 +171,19 @@ pub fn wgetch(input: *Input) GetchError!i32 {
 
     runRefresh(input);
 
-    // C: if (head == -1) fifo_push(); ch = fifo_pull();
+    // C: if (head == -1) { timed wait; fifo_push(); } ch = fifo_pull();
     if (input.fifo.head < 0) {
+        // The timed branch waits on the source when notimeout, a window delay
+        // or a half-delay tick applies; queued bytes never wait.
+        switch (options.waitFor(input.window, sp, input.halfdelay)) {
+            .none => {},
+            .forever => {
+                if (!try input.source.waitReadable(-1)) return error.Timeout;
+            },
+            .millis => |millis| {
+                if (!try input.source.waitReadable(millis)) return error.Timeout;
+            },
+        }
         const byte = try input.source.readByte() orelse return error.EndOfStream;
         // An empty ring always has room: head -1 implies tail 0.
         std.debug.assert(input.fifo.push(byte));
@@ -171,6 +216,10 @@ const LineEcho = struct {
 const Script = struct {
     bytes: []const u8,
     pos: usize = 0,
+    /// Last timeout handed to waitReadable, or null when it was never called.
+    waited: ?i32 = null,
+    /// Whether a wait reports a byte ready.
+    readable: bool = true,
 
     fn read(self: *Script) ReadError!?u8 {
         if (self.pos == self.bytes.len) return null;
@@ -184,8 +233,18 @@ const Script = struct {
         return self.read();
     }
 
+    fn wait(self: *Script, timeout_ms: i32) ReadError!bool {
+        self.waited = timeout_ms;
+        return self.readable;
+    }
+
+    fn waitFn(ctx: *anyopaque, timeout_ms: i32) ReadError!bool {
+        const self: *Script = @ptrCast(@alignCast(ctx));
+        return self.wait(timeout_ms);
+    }
+
     fn source(self: *Script) ByteSource {
-        return .{ .ctx = self, .readByteFn = readFn };
+        return .{ .ctx = self, .readByteFn = readFn, .waitFn = waitFn };
     }
 };
 
@@ -223,7 +282,7 @@ test "scripted source bytes come back through wgetch" {
 
     var script = Script{ .bytes = "ab" };
     var ring = fifo.Fifo{};
-    var input = Input{ .screen = sp, .fifo = &ring, .source = script.source() };
+    var input = Input{ .screen = sp, .fifo = &ring, .source = script.source(), .window = sp.stdscr.? };
 
     try std.testing.expectEqual(@as(i32, 'a'), try wgetch(&input));
     try std.testing.expectEqual(@as(i32, 'b'), try wgetch(&input));
@@ -238,7 +297,7 @@ test "an ungetch byte is reread before the source" {
     var ring = fifo.Fifo{};
     try std.testing.expect(ring.ungetch('X'));
     var script = Script{ .bytes = "a" };
-    var input = Input{ .screen = sp, .fifo = &ring, .source = script.source() };
+    var input = Input{ .screen = sp, .fifo = &ring, .source = script.source(), .window = sp.stdscr.? };
 
     try std.testing.expectEqual(@as(i32, 'X'), try wgetch(&input));
     try std.testing.expectEqual(@as(i32, 'a'), try wgetch(&input));
@@ -251,14 +310,14 @@ test "CR maps to LF only when nl is on" {
 
     var ring = fifo.Fifo{};
     var script = Script{ .bytes = "\r" };
-    var input = Input{ .screen = sp, .fifo = &ring, .source = script.source() };
+    var input = Input{ .screen = sp, .fifo = &ring, .source = script.source(), .window = sp.stdscr.? };
 
     sp.nl = true;
     try std.testing.expectEqual(@as(i32, '\n'), try wgetch(&input));
 
     var second_ring = fifo.Fifo{};
     var second_script = Script{ .bytes = "\r" };
-    var second = Input{ .screen = sp, .fifo = &second_ring, .source = second_script.source() };
+    var second = Input{ .screen = sp, .fifo = &second_ring, .source = second_script.source(), .window = sp.stdscr.? };
 
     sp.nl = false;
     try std.testing.expectEqual(@as(i32, '\r'), try wgetch(&second));
@@ -276,6 +335,7 @@ test "echo writes the returned byte and translates KEY_BACKSPACE" {
         .screen = sp,
         .fifo = &ring,
         .source = script.source(),
+        .window = sp.stdscr.?,
         .echo = capture.sink(),
     };
 
@@ -300,6 +360,7 @@ test "cooked mode reads an edited line and replays it" {
         .screen = sp,
         .fifo = &ring,
         .source = script.source(),
+        .window = sp.stdscr.?,
         .echo = capture.sink(),
     };
 
@@ -333,6 +394,7 @@ test "refresh runs before a blocking read" {
         .screen = sp,
         .fifo = &ring,
         .source = script.source(),
+        .window = sp.stdscr.?,
         .refresh = .{ .ctx = &refreshed, .refreshFn = Marker.run },
     };
 
@@ -347,9 +409,120 @@ test "an empty source is an error" {
 
     var script = Script{ .bytes = "" };
     var ring = fifo.Fifo{};
-    var input = Input{ .screen = sp, .fifo = &ring, .source = script.source() };
+    var input = Input{ .screen = sp, .fifo = &ring, .source = script.source(), .window = sp.stdscr.? };
 
     try std.testing.expectError(error.EndOfStream, wgetch(&input));
+}
+
+test "wtimeout 100 on an idle source times out after requesting 100 ms" {
+    const sp = try testScreen();
+    defer screen.delscreen(sp);
+    sp.raw = true;
+
+    var script = Script{ .bytes = "a", .readable = false };
+    var ring = fifo.Fifo{};
+    var input = Input{ .screen = sp, .fifo = &ring, .source = script.source(), .window = sp.stdscr.? };
+    options.wtimeout(input.window, 100);
+
+    try std.testing.expectError(error.Timeout, wgetch(&input));
+    try std.testing.expectEqual(@as(?i32, 100), script.waited);
+    // A timed-out wait does not consume the source.
+    try std.testing.expectEqual(@as(usize, 0), script.pos);
+}
+
+test "nodelay requests a zero timeout" {
+    const sp = try testScreen();
+    defer screen.delscreen(sp);
+    sp.raw = true;
+
+    var script = Script{ .bytes = "a", .readable = false };
+    var ring = fifo.Fifo{};
+    var input = Input{ .screen = sp, .fifo = &ring, .source = script.source(), .window = sp.stdscr.? };
+    options.nodelay(input.window, true);
+
+    try std.testing.expectError(error.Timeout, wgetch(&input));
+    try std.testing.expectEqual(@as(?i32, 0), script.waited);
+}
+
+test "halfdelay 1 requests 100 ms ticks" {
+    const sp = try testScreen();
+    defer screen.delscreen(sp);
+    sp.raw = true;
+
+    var script = Script{ .bytes = "a", .readable = false };
+    var ring = fifo.Fifo{};
+    var input = Input{ .screen = sp, .fifo = &ring, .source = script.source(), .window = sp.stdscr.? };
+    try std.testing.expectEqual(options.OK, options.halfdelay(sp, &input.halfdelay, 1));
+
+    try std.testing.expectError(error.Timeout, wgetch(&input));
+    try std.testing.expectEqual(@as(?i32, 100), script.waited);
+}
+
+test "notimeout requests an infinite wait" {
+    const sp = try testScreen();
+    defer screen.delscreen(sp);
+    sp.raw = true;
+
+    var script = Script{ .bytes = "a" };
+    var ring = fifo.Fifo{};
+    var input = Input{ .screen = sp, .fifo = &ring, .source = script.source(), .window = sp.stdscr.? };
+    options.notimeout(input.window, true);
+
+    try std.testing.expectEqual(@as(i32, 'a'), try wgetch(&input));
+    try std.testing.expectEqual(@as(?i32, -1), script.waited);
+}
+
+test "a byte arriving during a timed wait is returned" {
+    const sp = try testScreen();
+    defer screen.delscreen(sp);
+    sp.raw = true;
+
+    var script = Script{ .bytes = "a", .readable = true };
+    var ring = fifo.Fifo{};
+    var input = Input{ .screen = sp, .fifo = &ring, .source = script.source(), .window = sp.stdscr.? };
+    options.wtimeout(input.window, 250);
+
+    try std.testing.expectEqual(@as(i32, 'a'), try wgetch(&input));
+    try std.testing.expectEqual(@as(?i32, 250), script.waited);
+}
+
+test "buffered fifo bytes bypass the wait" {
+    const sp = try testScreen();
+    defer screen.delscreen(sp);
+    sp.raw = true;
+
+    var ring = fifo.Fifo{};
+    try std.testing.expect(ring.ungetch('X'));
+    var script = Script{ .bytes = "a", .readable = false };
+    var input = Input{ .screen = sp, .fifo = &ring, .source = script.source(), .window = sp.stdscr.? };
+    options.nodelay(input.window, true);
+
+    try std.testing.expectEqual(@as(i32, 'X'), try wgetch(&input));
+    try std.testing.expectEqual(@as(?i32, null), script.waited);
+}
+
+test "fd source waits through poll" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bytes", .data = "hi" });
+    const file = try tmp.dir.openFile(std.testing.io, "bytes", .{});
+    defer file.close(std.testing.io);
+
+    var fd_source = FdSource{ .fd = file.handle };
+    try std.testing.expect(try fd_source.source().waitReadable(0));
+}
+
+test "fd source reports a timeout on an empty pipe" {
+    var fds: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+    defer _ = std.c.close(fds[0]);
+    defer _ = std.c.close(fds[1]);
+
+    var fd_source = FdSource{ .fd = fds[0] };
+    try std.testing.expect(!try fd_source.source().waitReadable(0));
+
+    _ = std.c.write(fds[1], "x", 1);
+    try std.testing.expect(try fd_source.source().waitReadable(0));
 }
 
 test "fd source reads through std.posix.read" {

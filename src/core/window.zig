@@ -58,6 +58,11 @@ pub const Window = struct {
     flags: u16 = 0,
     /// C win->_scroll: set by scrollok, gates wscrl.
     scroll_ok: bool = false,
+    /// C win->_delay: 0 polls once, negative blocks, positive waits that
+    /// many milliseconds. Set by nodelay and wtimeout.
+    delay: i32 = -1,
+    /// C win->_notimeout: no timeout on function-key sequences.
+    notimeout: bool = false,
     /// Owned or borrowed row ownership; never inferred from flags.
     ownership: Ownership,
     /// Intrusive list links owned by the SCREEN registry.
