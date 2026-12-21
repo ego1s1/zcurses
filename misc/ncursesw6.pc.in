@@ -1,0 +1,18 @@
+# pkg-config file for the zcurses ncursesw-compatible library.
+#
+# Relocatable on purpose: prefix is derived from this file's own location
+# (<prefix>/lib/pkgconfig/ncursesw6.pc), so a staged install needs no
+# substitution at build time and can be moved after installing.
+
+prefix=${pcfiledir}/../..
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+
+Name: ncursesw6
+Description: ncurses 6.4 wide-character library built in Zig
+Version: 6.4.0
+URL: https://invisible-island.net/ncurses
+Libs: -L${libdir} -lncursesw
+Libs.private:
+Cflags: -I${includedir}
