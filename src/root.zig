@@ -44,6 +44,7 @@ pub const tty = .{
     .clear = @import("tty/clear.zig"),
     .screen = @import("tty/screen.zig"),
     .hashmap = @import("tty/hashmap.zig"),
+    .sigwinch = @import("tty/sigwinch.zig"),
 };
 
 pub const progs = .{
@@ -57,6 +58,9 @@ pub const progs = .{
     .helpers = @import("progs/helpers.zig"),
     .tset = @import("progs/tset.zig"),
     .reset_cmd = @import("progs/reset_cmd.zig"),
+    .infocmp = @import("progs/infocmp.zig"),
+    .dump_entry = @import("progs/dump_entry.zig"),
+    .capnames = @import("progs/capnames.zig"),
 };
 
 pub const base = .{
@@ -64,6 +68,7 @@ pub const base = .{
     .ops = @import("base/ops.zig"),
     .scroll = @import("base/scroll.zig"),
     .pad = @import("base/pad.zig"),
+    .resize = @import("base/resize.zig"),
 };
 
 pub const tinfo = .{
@@ -78,6 +83,11 @@ pub const tinfo = .{
     .tputs = @import("tinfo/tputs.zig"),
     .termcap_shim = @import("tinfo/termcap_shim.zig"),
 };
+
+pub const panel = @import("panel.zig");
+pub const menu = @import("menu.zig");
+pub const form = @import("form.zig");
+pub const form_fields = @import("form/fields.zig");
 
 pub const gen = .{
     .fallback = @import("gen/fallback.zig"),
@@ -169,6 +179,18 @@ test "wave 8 modules are reachable from the root" {
     std.testing.refAllDecls(tty.hashmap);
     std.testing.refAllDecls(progs.tset);
     std.testing.refAllDecls(progs.reset_cmd);
+}
+
+test "wave 9 modules are reachable from the root" {
+    std.testing.refAllDecls(panel);
+    std.testing.refAllDecls(menu);
+    std.testing.refAllDecls(form);
+    std.testing.refAllDecls(form_fields);
+    std.testing.refAllDecls(base.resize);
+    std.testing.refAllDecls(tty.sigwinch);
+    std.testing.refAllDecls(progs.infocmp);
+    std.testing.refAllDecls(progs.dump_entry);
+    std.testing.refAllDecls(progs.capnames);
 }
 
 test "build options are exported" {
