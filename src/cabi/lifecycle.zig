@@ -14,6 +14,7 @@
 
 const std = @import("std");
 const cabi = @import("../cabi.zig");
+const data = @import("data.zig");
 const lifecycle = @import("../core/lifecycle.zig");
 const screen = @import("../core/screen.zig");
 const window = @import("../core/window.zig");
@@ -170,6 +171,7 @@ export fn initscr() callconv(.c) ?*WINDOW {
     // resumes the screen instead of returning an exited one.
     _ = enterCbreak(sp);
     sp.exited = false;
+    data.publish(sp);
 
     var buffer: [1024]u8 = undefined;
     const file = std.Io.File{ .handle = sp.output_fd, .flags = .{ .nonblocking = false } };
@@ -221,6 +223,7 @@ export fn newterm(
         lifecycle.setCurrentScreen(sp);
         adoptScreen(sp);
         _ = enterCbreak(sp);
+        data.publish(sp);
     }
     return screenHandle(sp);
 }
@@ -232,6 +235,9 @@ export fn delscreen(handle: ?*SCREEN) callconv(.c) void {
         tty_state_screen = null;
     }
     lifecycle.delscreen(sp);
+    // Refresh after a deletion: when `sp` was current this clears the
+    // exported pointers instead of leaving them dangling on freed windows.
+    data.publish(lifecycle.currentScreen());
 }
 
 export fn set_term(new_screen: ?*SCREEN) callconv(.c) ?*SCREEN {
@@ -239,6 +245,7 @@ export fn set_term(new_screen: ?*SCREEN) callconv(.c) ?*SCREEN {
     if (screenFrom(new_screen)) |sp| {
         lifecycle.setCurrentScreen(sp);
         adoptScreen(sp);
+        data.publish(sp);
     }
     return if (old) |sp| screenHandle(sp) else null;
 }
