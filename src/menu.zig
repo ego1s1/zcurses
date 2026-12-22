@@ -4,10 +4,12 @@
 //! m_format.c).
 //!
 //! Scope of this slice: ASCII text widths (one column per byte, no wcwidth),
-//! no attributes, hooks, user pointers or mouse handling, and posting
-//! directly into a caller window instead of C's pad/subpad/usersub stack.
+//! attribute, hook and user-pointer storage with accessors (drawing does not
+//! apply attributes yet), no mouse handling, and posting directly into a
+//! caller window instead of C's pad/subpad stack.
 //! setMenuFormat and setMenuSpacing are ported and feed both posting and
-//! scaleMenu; the mark is fixed at the C default "-" (no setMenuMark).
+//! scaleMenu; setMenuMark replaces the mark with an owned copy and
+//! recalculates the geometry.
 //!
 //! Ownership: newItem copies the name and description into the item (C keeps
 //! the caller's pointers) and freeItem releases them. newMenu copies the item
@@ -28,6 +30,7 @@
 const std = @import("std");
 const addch = @import("base/addch.zig");
 const ops = @import("base/ops.zig");
+const attr = @import("core/attr.zig");
 const line = @import("core/line.zig");
 const window = @import("core/window.zig");
 
@@ -111,6 +114,8 @@ pub const Item = struct {
     name: []u8,
     description: []u8,
     imenu: ?*Menu = null,
+    /// Application data pointer (C userptr).
+    userptr: ?*anyopaque = null,
     opt: ItemOptions = ALL_ITEM_OPTS,
     index: i16 = 0,
     /// Grid cell of the item inside its menu, set when items are linked.
@@ -237,11 +242,14 @@ pub fn itemOptsOff(item: *Item, opts: ItemOptions) Error!void {
 
 const DEFAULT_FROWS: i16 = 16;
 const DEFAULT_FCOLS: i16 = 1;
-const DEFAULT_MARK = "-";
+const DEFAULT_MARK: [:0]const u8 = "-";
 
 const MAX_SPC_DESC: i32 = 8;
 const MAX_SPC_COLS: i32 = 8;
 const MAX_SPC_ROWS: i32 = 3;
+
+/// Application hook (menu.h Menu_Hook), called with the menu handle.
+pub const MenuHook = *const fn (menu: *Menu) callconv(.c) void;
 
 /// A menu (menu.h MENU) over an owned copy of an item pointer array.
 pub const Menu = struct {
@@ -269,12 +277,29 @@ pub const Menu = struct {
     items: []*Item = &.{},
     curitem: ?*Item = null,
     toprow: i16 = 0,
-    mark: []const u8 = DEFAULT_MARK,
+    mark: [:0]const u8 = DEFAULT_MARK,
+    /// Whether `mark` is an owned copy that freeMenu must release.
+    mark_allocated: bool = false,
     pad: u8 = ' ',
+    /// Selection, non-selection and inactive attributes (C fore, back, grey).
+    fore: attr.chtype = attr.A_REVERSE,
+    back: attr.chtype = attr.A_NORMAL,
+    grey: attr.chtype = attr.A_UNDERLINE,
     opt: MenuOptions = ALL_MENU_OPTS,
     posted: bool = false,
     /// Window the menu is posted into; borrowed, cleared by unpostMenu.
     win: ?*window.Window = null,
+    /// C userwin: application window set by setMenuWin (borrowed).
+    userwin: ?*window.Window = null,
+    /// C usersub: application subwindow set by setMenuSub (borrowed).
+    usersub: ?*window.Window = null,
+    /// Application data pointer (C userptr).
+    userptr: ?*anyopaque = null,
+    /// Application hooks (C menuinit, menuterm, iteminit, itemterm).
+    menuinit: ?MenuHook = null,
+    menuterm: ?MenuHook = null,
+    iteminit: ?MenuHook = null,
+    itemterm: ?MenuHook = null,
 
     pub fn itemCount(self: *const Menu) i32 {
         return @intCast(self.items.len);
@@ -307,7 +332,6 @@ fn connectItems(allocator: std.mem.Allocator, menu: *Menu, items: []const *Item)
     }
 
     const owned = try allocator.alloc(*Item, items.len);
-    errdefer allocator.free(owned);
     @memcpy(owned, items);
     menu.items = owned;
     errdefer {
@@ -315,6 +339,11 @@ fn connectItems(allocator: std.mem.Allocator, menu: *Menu, items: []const *Item)
             item.imenu = null;
             item.index = 0;
         }
+        if (menu.pattern.len != 0) allocator.free(menu.pattern);
+        menu.pattern = &.{};
+        menu.pindex = 0;
+        menu.items = &.{};
+        allocator.free(owned);
     }
 
     for (owned, 0..) |item, i| {
@@ -368,12 +397,34 @@ pub fn freeMenu(allocator: std.mem.Allocator, menu: *Menu) Error!void {
         disconnectItems(allocator, menu);
         allocator.free(items);
     }
+    if (menu.mark_allocated) allocator.free(menu.mark);
     allocator.destroy(menu);
 }
 
 /// C menu_items.
 pub fn menuItems(menu: *const Menu) []const *Item {
     return menu.items;
+}
+
+/// C set_menu_items: replace the connected item array. An empty array
+/// disconnects the menu; an item already connected elsewhere is E_CONNECTED
+/// and leaves the menu unchanged.
+pub fn setMenuItems(allocator: std.mem.Allocator, menu: *Menu, items: []const *Item) !void {
+    if (menu.posted) return error.Posted;
+    // Handing back the array already connected is a no-op, and items owned by
+    // this menu are about to be disconnected rather than rejected.
+    if (items.ptr == menu.items.ptr and items.len == menu.items.len) return;
+    for (items) |item| {
+        if (item.imenu) |owner| {
+            if (owner != menu) return error.Connected;
+        }
+    }
+    if (menu.items.len != 0) {
+        const old = menu.items;
+        disconnectItems(allocator, menu);
+        allocator.free(old);
+    }
+    try connectItems(allocator, menu, items);
 }
 
 /// C current_item.
@@ -434,9 +485,204 @@ pub fn menuOptsOff(menu: *Menu, opts: MenuOptions) Error!void {
     return setMenuOpts(menu, menu.opt & ~(opts & ALL_MENU_OPTS));
 }
 
-/// C menu_mark: the current-item mark string.
-pub fn menuMark(menu: *const Menu) []const u8 {
+/// C menu_mark: the current-item mark string (empty when there is none).
+pub fn menuMark(menu: *const Menu) [:0]const u8 {
     return menu.mark;
+}
+
+/// C set_menu_mark: replace the mark with an owned copy. An empty or
+/// non-printable mark clears it. A posted menu only accepts a mark of the
+/// current length; otherwise the geometry is recalculated.
+pub fn setMenuMark(allocator: std.mem.Allocator, menu: *Menu, mark: []const u8) !void {
+    const printable = mark.len != 0 and isPrintable(mark);
+    const len: usize = if (printable) mark.len else 0;
+    if (menu.posted and menu.mark.len != len) return error.BadArgument;
+
+    var new_mark: [:0]const u8 = "";
+    if (len != 0) new_mark = try allocator.dupeSentinel(u8, mark, 0);
+
+    if (menu.mark_allocated) allocator.free(menu.mark);
+    menu.mark = new_mark;
+    menu.mark_allocated = len != 0;
+
+    if (menu.posted) {
+        drawMenu(menu);
+    } else {
+        calculateItemLengthAndWidth(menu);
+    }
+}
+
+/// C menu_pad: the name/description separator character.
+pub fn menuPad(menu: *const Menu) i32 {
+    return menu.pad;
+}
+
+/// C set_menu_pad: set the separator, which must be printable; a posted menu
+/// is redrawn.
+pub fn setMenuPad(menu: *Menu, pad: i32) Error!void {
+    const byte: u8 = @truncate(@as(u32, @bitCast(pad)));
+    if (!std.ascii.isPrint(byte)) return error.BadArgument;
+    menu.pad = byte;
+    if (menu.posted) drawMenu(menu);
+}
+
+fn validAttribute(value: attr.chtype) bool {
+    return value == attr.A_NORMAL or (value & attr.A_ATTRIBUTES) == value;
+}
+
+/// C menu_fore: attribute for the current or selected items.
+pub fn menuFore(menu: *const Menu) attr.chtype {
+    return menu.fore;
+}
+
+/// C set_menu_fore: replace the selection attribute and redraw a posted menu.
+pub fn setMenuFore(menu: *Menu, value: attr.chtype) Error!void {
+    if (!validAttribute(value)) return error.BadArgument;
+    if (menu.fore == value) return;
+    menu.fore = value;
+    if (menu.posted) drawMenu(menu);
+}
+
+/// C menu_back: attribute for selectable but unselected items.
+pub fn menuBack(menu: *const Menu) attr.chtype {
+    return menu.back;
+}
+
+/// C set_menu_back: replace the non-selection attribute and redraw a posted
+/// menu.
+pub fn setMenuBack(menu: *Menu, value: attr.chtype) Error!void {
+    if (!validAttribute(value)) return error.BadArgument;
+    if (menu.back == value) return;
+    menu.back = value;
+    if (menu.posted) drawMenu(menu);
+}
+
+/// C menu_grey: attribute for non-selectable items.
+pub fn menuGrey(menu: *const Menu) attr.chtype {
+    return menu.grey;
+}
+
+/// C set_menu_grey: replace the inactive attribute and redraw a posted menu.
+pub fn setMenuGrey(menu: *Menu, value: attr.chtype) Error!void {
+    if (!validAttribute(value)) return error.BadArgument;
+    if (menu.grey == value) return;
+    menu.grey = value;
+    if (menu.posted) drawMenu(menu);
+}
+
+// ---------------------------------------------------------------------------
+// Hooks, user pointers and windows
+// ---------------------------------------------------------------------------
+
+/// C menu_init: the hook called around posting and top-row changes.
+pub fn menuInit(menu: *const Menu) ?MenuHook {
+    return menu.menuinit;
+}
+
+/// C set_menu_init.
+pub fn setMenuInit(menu: *Menu, hook: ?MenuHook) void {
+    menu.menuinit = hook;
+}
+
+/// C menu_term: the hook called around unposting and top-row changes.
+pub fn menuTerm(menu: *const Menu) ?MenuHook {
+    return menu.menuterm;
+}
+
+/// C set_menu_term.
+pub fn setMenuTerm(menu: *Menu, hook: ?MenuHook) void {
+    menu.menuterm = hook;
+}
+
+/// C item_init: the hook called around posting and item changes.
+pub fn itemInit(menu: *const Menu) ?MenuHook {
+    return menu.iteminit;
+}
+
+/// C set_item_init.
+pub fn setItemInit(menu: *Menu, hook: ?MenuHook) void {
+    menu.iteminit = hook;
+}
+
+/// C item_term: the hook called around unposting and item changes.
+pub fn itemTerm(menu: *const Menu) ?MenuHook {
+    return menu.itemterm;
+}
+
+/// C set_item_term.
+pub fn setItemTerm(menu: *Menu, hook: ?MenuHook) void {
+    menu.itemterm = hook;
+}
+
+/// C menu_userptr: the application pointer stored on the menu.
+pub fn menuUserptr(menu: *const Menu) ?*anyopaque {
+    return menu.userptr;
+}
+
+/// C set_menu_userptr.
+pub fn setMenuUserptr(menu: *Menu, ptr: ?*anyopaque) void {
+    menu.userptr = ptr;
+}
+
+/// C item_userptr: the application pointer stored on the item.
+pub fn itemUserptr(item: *const Item) ?*anyopaque {
+    return item.userptr;
+}
+
+/// C set_item_userptr.
+pub fn setItemUserptr(item: *Item, ptr: ?*anyopaque) void {
+    item.userptr = ptr;
+}
+
+/// C item_visible: whether the item is inside a posted menu's visible rows.
+pub fn itemVisible(item: *const Item) bool {
+    const menu = item.imenu orelse return false;
+    if (!menu.posted) return false;
+    const y: i32 = item.y;
+    return y >= menu.toprow and y < @as(i32, menu.toprow) + @as(i32, menu.arows);
+}
+
+/// C menu_win: the application window, or null when none was set.
+pub fn menuWin(menu: *const Menu) ?*window.Window {
+    return menu.userwin;
+}
+
+/// C menu_sub: the application subwindow, falling back to the window.
+pub fn menuSub(menu: *const Menu) ?*window.Window {
+    return menu.usersub orelse menu.userwin;
+}
+
+/// C set_menu_win: store the application window. Rejected while posted.
+pub fn setMenuWin(menu: *Menu, win: ?*window.Window) Error!void {
+    if (menu.posted) return error.Posted;
+    menu.userwin = win;
+}
+
+/// C set_menu_sub: store the application subwindow. Rejected while posted.
+pub fn setMenuSub(menu: *Menu, win: ?*window.Window) Error!void {
+    if (menu.posted) return error.Posted;
+    menu.usersub = win;
+}
+
+// ---------------------------------------------------------------------------
+// Top row
+// ---------------------------------------------------------------------------
+
+/// C top_row: the first visible row, or null when no items are connected.
+pub fn topRow(menu: *const Menu) ?i32 {
+    if (menu.items.len == 0) return null;
+    return menu.toprow;
+}
+
+/// C set_top_row: scroll so `row` is the top row and its first item current.
+pub fn setTopRow(menu: *Menu, row: i32) Error!void {
+    if (menu.items.len == 0) return error.NotConnected;
+    const max_row: i32 = @as(i32, menu.rows) - @as(i32, menu.arows);
+    if (row < 0 or row > max_row) return error.BadArgument;
+    if (row == menu.toprow) return;
+    const index: usize = @intCast(if (menu.opt & O_ROWMAJOR != 0) row * menu.cols else row);
+    resetPattern(menu);
+    newTopRowAndCurrentItem(menu, @intCast(row), menu.items[index]);
 }
 
 // ---------------------------------------------------------------------------
@@ -651,9 +897,10 @@ fn patternString(menu: *const Menu) []const u8 {
     return menu.pattern[0..@intCast(menu.pindex)];
 }
 
-/// C menu_pattern: the match buffer (empty when no pattern is set).
-pub fn menuPattern(menu: *const Menu) []const u8 {
-    return patternString(menu);
+/// C menu_pattern: the NUL-terminated match buffer (empty when none is set).
+pub fn menuPattern(menu: *const Menu) [:0]const u8 {
+    if (menu.pattern.len == 0) return "";
+    return menu.pattern[0..@intCast(menu.pindex) :0];
 }
 
 /// menu.priv.h Add_Character_To_Pattern.
@@ -1456,4 +1703,101 @@ test "post and scale reject a menu without items" {
     defer window.destroy(win, allocator);
     try testing.expectError(error.NotConnected, postMenu(menu, win));
     try testing.expectError(error.NotPosted, menuDriver(menu, REQ_NEXT_ITEM));
+}
+
+test "attributes, mark, pad and hooks round-trip" {
+    const allocator = testing.allocator;
+    const f = try fixture(allocator, &.{ "alpha", "beta" }, &.{});
+    defer f.deinit(allocator);
+    const menu = f.menu;
+
+    // Defaults match _nc_Default_Menu.
+    try testing.expectEqual(attr.A_REVERSE, menuFore(menu));
+    try testing.expectEqual(attr.A_NORMAL, menuBack(menu));
+    try testing.expectEqual(attr.A_UNDERLINE, menuGrey(menu));
+    try testing.expectEqual(@as(i32, ' '), menuPad(menu));
+    try testing.expectEqualStrings("-", menuMark(menu));
+
+    try setMenuFore(menu, attr.A_REVERSE | attr.A_BOLD);
+    try testing.expectEqual(attr.A_REVERSE | attr.A_BOLD, menuFore(menu));
+    // Character bits are not a valid attribute.
+    try testing.expectError(error.BadArgument, setMenuFore(menu, 0x1));
+    try setMenuBack(menu, attr.A_UNDERLINE);
+    try setMenuGrey(menu, attr.A_NORMAL);
+    try testing.expectEqual(attr.A_UNDERLINE, menuBack(menu));
+    try testing.expectEqual(attr.A_NORMAL, menuGrey(menu));
+
+    try setMenuPad(menu, '|');
+    try testing.expectEqual(@as(i32, '|'), menuPad(menu));
+    try testing.expectError(error.BadArgument, setMenuPad(menu, 0x1));
+
+    // A mark is copied and owned; the geometry tracks its length.
+    var rows: i32 = 0;
+    var cols: i32 = 0;
+    try scaleMenu(menu, &rows, &cols);
+    const before = cols;
+    try setMenuMark(allocator, menu, ">>");
+    try testing.expectEqualStrings(">>", menuMark(menu));
+    try scaleMenu(menu, &rows, &cols);
+    try testing.expectEqual(before + 1, cols);
+    try setMenuMark(allocator, menu, "");
+    try testing.expectEqualStrings("", menuMark(menu));
+
+    const Hook = struct {
+        fn call(_: *Menu) callconv(.c) void {}
+    };
+    setMenuInit(menu, Hook.call);
+    setItemTerm(menu, Hook.call);
+    try testing.expectEqual(@as(?MenuHook, Hook.call), menuInit(menu));
+    try testing.expectEqual(@as(?MenuHook, Hook.call), itemTerm(menu));
+    try testing.expectEqual(@as(?MenuHook, null), menuTerm(menu));
+
+    var payload: u32 = 7;
+    setMenuUserptr(menu, &payload);
+    setItemUserptr(f.items[0], &payload);
+    try testing.expectEqual(@as(?*anyopaque, &payload), menuUserptr(menu));
+    try testing.expectEqual(@as(?*anyopaque, &payload), itemUserptr(f.items[0]));
+}
+
+test "top row, visibility and item array replacement" {
+    const allocator = testing.allocator;
+    const f = try fixture(allocator, &.{ "a", "b", "c", "d" }, &.{});
+    defer f.deinit(allocator);
+    const menu = f.menu;
+    try setMenuFormat(menu, 2, 1);
+
+    const win = try window.create(allocator, 2, 4, 0, 0, 0);
+    defer window.destroy(win, allocator);
+    try setMenuWin(menu, win);
+    try testing.expectEqual(@as(?*window.Window, win), menuWin(menu));
+    // menu_sub falls back to the window when no subwindow is set.
+    try testing.expectEqual(@as(?*window.Window, win), menuSub(menu));
+    try postMenu(menu, win);
+    defer unpostMenu(menu) catch {};
+
+    try testing.expectEqual(@as(?i32, 0), topRow(menu));
+    try testing.expect(itemVisible(f.items[0]));
+    try testing.expect(!itemVisible(f.items[2]));
+
+    try setTopRow(menu, 2);
+    try testing.expectEqual(@as(?i32, 2), topRow(menu));
+    try testing.expectEqual(f.items[2], menu.curitem.?);
+    try testing.expect(itemVisible(f.items[2]));
+    try testing.expect(!itemVisible(f.items[0]));
+    try testing.expectError(error.BadArgument, setTopRow(menu, 3));
+    // Window setters are rejected while posted.
+    try testing.expectError(error.Posted, setMenuWin(menu, null));
+    try testing.expectError(error.Posted, setMenuSub(menu, win));
+
+    try unpostMenu(menu);
+    const item = try newItem(allocator, "solo", "");
+    var one = [_]*Item{item};
+    try setMenuItems(allocator, menu, &one);
+    try testing.expectEqual(@as(usize, 1), menu.items.len);
+    try testing.expectEqual(item, menu.items[0]);
+    try testing.expectEqual(@as(?i32, 0), topRow(menu));
+
+    // Disconnect before releasing the item; the menu goes back to empty.
+    try setMenuItems(allocator, menu, &.{});
+    try freeItem(allocator, item);
 }
