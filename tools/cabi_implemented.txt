@@ -422,3 +422,14 @@ erasewchar
 killwchar
 use_screen
 new_prescr
+deleteln
+insertln
+mcprint
+mvderwin
+redrawwin
+scrl
+set_tabsize
+use_window
+wdeleteln
+winsertln
+wunctrl
