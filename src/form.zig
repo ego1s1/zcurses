@@ -1,6 +1,8 @@
-//! Form and field lifecycle: FIELD and FORM storage, buffers and posting.
-//! Mirrors ncurses/form fld_def.c, fld_dup.c, fld_move.c, frm_def.c, frm_post.c,
-//! frm_win.c and fld_current.c.
+//! Form and field lifecycle: FIELD and FORM storage, buffers, pages and
+//! posting. Mirrors ncurses/form fld_def.c, fld_dup.c, fld_link.c, fld_move.c,
+//! fld_attr.c, fld_just.c, fld_pad.c, fld_stat.c, fld_user.c, fld_page.c,
+//! fld_max.c, frm_def.c, frm_post.c, frm_win.c, frm_data.c, frm_hook.c,
+//! frm_opts.c, frm_page.c, frm_user.c and fld_current.c.
 //!
 //! A FIELD owns its buffer: `nbuf + 1` NUL-terminated byte strings of
 //! `drows * dcols` cells, the same view C's field_buffer() hands to callers.
@@ -14,13 +16,18 @@
 //! back to without a SCREEN, so posting requires a window; the C default
 //! arrives with the C shim integration.
 //!
-//! Pages, the per-field window, hooks, field types and the key driver are
+//! Field attributes, justification, pad character, status bits, user
+//! pointers, form options, hooks, pages and growable/linked field flags are
+//! stored with accessors, but drawing does not apply attributes yet and the
+//! posting path does not invoke hooks. The per-field window, actual buffer
+//! growth for dynamic fields, the field type driver and the key driver remain
 //! later PRs. postForm here paints each field's buffer into the form window
 //! through the merged base operations.
 
 const std = @import("std");
 const addch = @import("base/addch.zig");
 const ops = @import("base/ops.zig");
+const attr = @import("core/attr.zig");
 const window = @import("core/window.zig");
 
 pub const FieldOptions = u32;
@@ -40,6 +47,42 @@ pub const O_STATIC: FieldOptions = 0x0200;
 /// STD_FIELD_OPTS: the options a fresh field starts with.
 pub const STD_FIELD_OPTS: FieldOptions = O_VISIBLE | O_ACTIVE | O_PUBLIC |
     O_EDIT | O_WRAP | O_BLANK | O_AUTOSKIP | O_NULLOK | O_PASSOK | O_STATIC;
+
+// ncurses extension field options from form.h.
+pub const O_DYNAMIC_JUSTIFY: FieldOptions = 0x0400;
+pub const O_NO_LEFT_STRIP: FieldOptions = 0x0800;
+pub const O_EDGE_INSERT_STAY: FieldOptions = 0x1000;
+pub const O_INPUT_LIMIT: FieldOptions = 0x2000;
+
+/// ALL_FIELD_OPTS: every option bit form.h defines.
+pub const ALL_FIELD_OPTS: FieldOptions = STD_FIELD_OPTS | O_DYNAMIC_JUSTIFY |
+    O_NO_LEFT_STRIP | O_EDGE_INSERT_STAY | O_INPUT_LIMIT;
+
+// Field status bits (form.priv.h).
+/// _CHANGED: buffer 0 has been modified.
+pub const CHANGED: u16 = 0x01;
+/// _NEWTOP: vertical scrolling occurred.
+pub const NEWTOP: u16 = 0x02;
+/// _NEWPAGE: the field begins a new page.
+pub const NEWPAGE: u16 = 0x04;
+/// _MAY_GROW: a dynamic field may still grow.
+pub const MAY_GROW: u16 = 0x08;
+
+// Field justification values from form.h.
+pub const NO_JUSTIFICATION: i16 = 0;
+pub const JUSTIFY_LEFT: i16 = 1;
+pub const JUSTIFY_CENTER: i16 = 2;
+pub const JUSTIFY_RIGHT: i16 = 3;
+
+/// Form options (form.h O_NL_OVERLOAD and O_BS_OVERLOAD).
+pub const FormOptions = u32;
+pub const O_NL_OVERLOAD: FormOptions = 0x0001;
+pub const O_BS_OVERLOAD: FormOptions = 0x0002;
+/// ALL_FORM_OPTS: every form option bit.
+pub const ALL_FORM_OPTS: FormOptions = O_NL_OVERLOAD | O_BS_OVERLOAD;
+
+/// Application hook (form.h Form_Hook), called with the form handle.
+pub const FormHook = *const fn (form: *Form) callconv(.c) void;
 
 /// Form status bit for a posted form (mf_common.h _POSTED).
 pub const POSTED: u16 = 0x01;
@@ -80,10 +123,40 @@ pub const Field = struct {
     /// FORM and resets them on every field change; the merged driver
     /// remembers the position per field instead.
     cursor: usize = 0,
+    /// C status: _CHANGED, _NEWTOP, _NEWPAGE and _MAY_GROW bits.
+    status: u16 = 0,
+    /// C just: one of the JUSTIFY_* values.
+    just: i16 = NO_JUSTIFICATION,
+    /// C page: index of the page the field is on, assigned by its form.
+    page: i16 = 0,
+    /// C pad: the character that fills the field.
+    pad: u8 = ' ',
+    /// C fore/back: display attributes, stored but not drawn yet.
+    fore: attr.chtype = attr.A_NORMAL,
+    back: attr.chtype = attr.A_NORMAL,
+    /// C maxgrow: maximum growth of a dynamic field, 0 for no limit.
+    maxgrow: i32 = 0,
+    /// C usrptr: application data pointer.
+    usrptr: ?*anyopaque = null,
+    /// C arg: argument made for the field type (see the C ABI shim).
+    arg: ?*anyopaque = null,
+    /// C link: the next field sharing this field's buffers, null when alone.
+    /// null is this field itself, so a chain is a cycle like C's.
+    link: ?*Field = null,
 
     /// Cells per buffer (C Buffer_Length).
     pub fn bufferLength(self: *const Field) usize {
         return self.drows * self.dcols;
+    }
+
+    /// C Single_Line_Field: one visible row and no off-screen rows.
+    pub fn isSingleLine(self: *const Field) bool {
+        return self.rows + self.nrow == 1;
+    }
+
+    /// C Growable: a dynamic field that may still grow.
+    pub fn isGrowable(self: *const Field) bool {
+        return self.status & MAY_GROW != 0;
     }
 
     /// C Field_Is_Selectable: both O_ACTIVE and O_VISIBLE.
@@ -92,8 +165,16 @@ pub const Field = struct {
     }
 };
 
-/// A form (C FORM). The fields array is owned by the form; the Window slots
-/// are borrowed from the caller.
+/// One page of a form (C _PAGE): the range of field indices on it. The C
+/// sorted-order bounds (smin/smax) are not kept because no merged entry point
+/// uses them.
+pub const Page = struct {
+    pmin: usize,
+    pmax: usize,
+};
+
+/// A form (C FORM). The fields array and the page ranges are owned by the
+/// form; the Window slots are borrowed from the caller.
 pub const Form = struct {
     status: u16 = 0,
     rows: usize = 0,
@@ -105,6 +186,20 @@ pub const Form = struct {
     sub: ?*window.Window = null,
     fields: []*Field,
     current: ?*Field = null,
+    /// C opts: O_NL_OVERLOAD and O_BS_OVERLOAD (the driver does not read
+    /// them yet).
+    opts: FormOptions = ALL_FORM_OPTS,
+    /// C usrptr: application data pointer.
+    usrptr: ?*anyopaque = null,
+    /// C page: the field index range of each page, empty without fields.
+    pages: []Page = &.{},
+    /// C curpage: the current page index, -1 when no page is connected.
+    curpage: i32 = -1,
+    /// C hooks, stored but not invoked by the merged posting path.
+    forminit: ?FormHook = null,
+    formterm: ?FormHook = null,
+    fieldinit: ?FormHook = null,
+    fieldterm: ?FormHook = null,
 
     pub fn isPosted(self: *const Form) bool {
         return self.status & POSTED != 0;
@@ -195,6 +290,144 @@ pub const Form = struct {
             self.curcol = field.left;
         }
     }
+
+    /// C form_page: the current page index, -1 when none is connected.
+    pub fn formPage(self: *const Form) i32 {
+        return self.curpage;
+    }
+
+    /// C set_form_page: switch the current page. An unposted form just moves
+    /// to the page's first active field; a posted form also repositions the
+    /// cursor. C validates the field being left first; the merged model has no
+    /// validator here, so that check belongs to the driver.
+    pub fn setFormPage(self: *Form, page: i32) Error!void {
+        if (page < 0 or self.pages.len == 0) return error.BadArgument;
+        if (page >= @as(i32, @intCast(self.pages.len))) return error.BadArgument;
+        if (self.curpage == page) return;
+
+        const index: usize = @intCast(page);
+        if (!self.isPosted()) {
+            self.curpage = page;
+            self.current = firstFieldOnPage(self, index);
+            return;
+        }
+
+        const target = firstFieldOnPage(self, index) orelse return error.RequestDenied;
+        const previous = self.curpage;
+        self.curpage = page;
+        self.setCurrentField(target) catch |err| {
+            self.curpage = previous;
+            return err;
+        };
+    }
+
+    /// C data_ahead: whether the current field of a posted form holds
+    /// non-padding data outside the visible area. The merged model never
+    /// scrolls, so the visible area starts at the field origin and the
+    /// off-screen cells are the buffer rows past `rows` (multi-row fields) or
+    /// the columns past `cols` (single-line fields).
+    pub fn dataAhead(self: *const Form) bool {
+        if (!self.isPosted()) return false;
+        const field = self.current orelse return false;
+
+        if (field.isSingleLine()) {
+            var pos = field.cols;
+            while (pos < field.dcols) : (pos += field.cols) {
+                const check_len = @min(field.cols, field.dcols - pos);
+                for (field.buf[pos .. pos + check_len]) |cell| {
+                    if (cell != field.pad) return true;
+                }
+            }
+            return false;
+        }
+
+        var row = field.rows;
+        while (row < field.drows) : (row += 1) {
+            const start = row * field.dcols;
+            for (field.buf[start .. start + field.dcols]) |cell| {
+                if (cell != field.pad) return true;
+            }
+        }
+        return false;
+    }
+
+    /// C data_behind: whether the current field of a posted form is scrolled
+    /// away from its beginning. The merged model has no scrolling offsets
+    /// (C toprow and begincol stay zero), so nothing is ever behind.
+    pub fn dataBehind(self: *const Form) bool {
+        _ = self;
+        return false;
+    }
+
+    /// C form_opts: the option bits.
+    pub fn formOpts(self: *const Form) FormOptions {
+        return self.opts & ALL_FORM_OPTS;
+    }
+
+    /// C set_form_opts: replace the options; unknown bits are dropped as C does.
+    pub fn setFormOpts(self: *Form, opts: FormOptions) void {
+        self.opts = opts & ALL_FORM_OPTS;
+    }
+
+    /// C form_opts_on: turn option bits on.
+    pub fn formOptsOn(self: *Form, opts: FormOptions) void {
+        self.opts |= opts & ALL_FORM_OPTS;
+    }
+
+    /// C form_opts_off: turn option bits off.
+    pub fn formOptsOff(self: *Form, opts: FormOptions) void {
+        self.opts &= ~(opts & ALL_FORM_OPTS);
+    }
+
+    /// C form_init: the hook for posting and page changes.
+    pub fn formInit(self: *const Form) ?FormHook {
+        return self.forminit;
+    }
+
+    /// C set_form_init.
+    pub fn setFormInit(self: *Form, hook: ?FormHook) void {
+        self.forminit = hook;
+    }
+
+    /// C form_term: the hook for unposting and page changes.
+    pub fn formTerm(self: *const Form) ?FormHook {
+        return self.formterm;
+    }
+
+    /// C set_form_term.
+    pub fn setFormTerm(self: *Form, hook: ?FormHook) void {
+        self.formterm = hook;
+    }
+
+    /// C field_init: the hook for posting and field changes.
+    pub fn fieldInit(self: *const Form) ?FormHook {
+        return self.fieldinit;
+    }
+
+    /// C set_field_init.
+    pub fn setFieldInit(self: *Form, hook: ?FormHook) void {
+        self.fieldinit = hook;
+    }
+
+    /// C field_term: the hook for unposting and field changes.
+    pub fn fieldTerm(self: *const Form) ?FormHook {
+        return self.fieldterm;
+    }
+
+    /// C set_field_term.
+    pub fn setFieldTerm(self: *Form, hook: ?FormHook) void {
+        self.fieldterm = hook;
+    }
+
+    /// C form_userptr: the application pointer stored on the form.
+    pub fn formUserptr(self: *const Form) ?*anyopaque {
+        return self.usrptr;
+    }
+
+    /// C set_form_userptr.
+    pub fn setFormUserptr(self: *Form, ptr: ?*anyopaque) void {
+        self.usrptr = ptr;
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -246,15 +479,28 @@ pub fn newField(
     return field;
 }
 
-/// C free_field: release a disconnected field and its buffers.
+/// C free_field: release a disconnected field. Linked fields share one buffer,
+/// so it is freed only when the last member of the chain goes; the others are
+/// unlinked first.
 pub fn freeField(field: *Field, allocator: std.mem.Allocator) Error!void {
     if (field.form != null) return error.Connected;
-    allocator.free(field.buf);
+
+    const next = field.link orelse field;
+    if (next == field) {
+        allocator.free(field.buf);
+    } else {
+        var previous = field;
+        while ((previous.link orelse previous) != field) {
+            previous = previous.link orelse previous;
+        }
+        previous.link = field.link;
+    }
     allocator.destroy(field);
 }
 
-/// C dup_field: copy a field's geometry, options and buffers to a new field at
-/// `top`/`left`. The copy is independent and starts disconnected.
+/// C dup_field: copy a field's geometry, attributes, options and buffers to a
+/// new independent field at `top`/`left`. The copy starts disconnected and,
+/// like C, without a page or changed status.
 pub fn dupField(
     field: *Field,
     allocator: std.mem.Allocator,
@@ -263,9 +509,57 @@ pub fn dupField(
 ) !*Field {
     if (top < 0 or left < 0) return error.BadArgument;
 
-    const copy = try newField(allocator, field.rows, field.cols, top, left, field.nrow, field.nbuf);
-    copy.opts = field.opts;
-    @memcpy(copy.buf, field.buf);
+    const copy = try allocator.create(Field);
+    errdefer allocator.destroy(copy);
+    const buf = try allocator.dupe(u8, field.buf);
+    errdefer allocator.free(buf);
+
+    copy.* = .{
+        .rows = field.rows,
+        .cols = field.cols,
+        .top = top,
+        .left = left,
+        .drows = field.drows,
+        .dcols = field.dcols,
+        .nrow = field.nrow,
+        .nbuf = field.nbuf,
+        .opts = field.opts,
+        .just = field.just,
+        .fore = field.fore,
+        .back = field.back,
+        .pad = field.pad,
+        .maxgrow = field.maxgrow,
+        .usrptr = field.usrptr,
+        .buf = buf,
+    };
+    return copy;
+}
+
+/// C link_field: a field at `top`/`left` that shares `field`'s buffers but has
+/// independent attributes. The chain is circular like C's, so the shared
+/// buffer is released once by freeField.
+pub fn linkField(
+    field: *Field,
+    allocator: std.mem.Allocator,
+    top: i32,
+    left: i32,
+) !*Field {
+    if (top < 0 or left < 0) return error.BadArgument;
+
+    const copy = try allocator.create(Field);
+    errdefer allocator.destroy(copy);
+
+    copy.* = field.*;
+    copy.top = top;
+    copy.left = left;
+    copy.index = 0;
+    copy.page = 0;
+    copy.form = null;
+    copy.cursor = 0;
+    copy.status = 0;
+    copy.arg = null;
+    copy.link = field.link orelse field;
+    field.link = copy;
     return copy;
 }
 
@@ -275,6 +569,130 @@ pub fn moveField(field: *Field, top: i32, left: i32) Error!void {
     if (field.form != null) return error.Connected;
     field.top = top;
     field.left = left;
+}
+
+// ---------------------------------------------------------------------------
+// Field attributes, status and user data
+// ---------------------------------------------------------------------------
+
+/// C valid attribute test: A_NORMAL or only attribute bits, no stray
+/// character bits.
+fn validAttribute(value: attr.chtype) bool {
+    return value == attr.A_NORMAL or (value & attr.A_ATTRIBUTES) == value;
+}
+
+/// C field_fore: the foreground attribute.
+pub fn fieldFore(field: *const Field) attr.chtype {
+    return field.fore & attr.A_ATTRIBUTES;
+}
+
+/// C set_field_fore.
+pub fn setFieldFore(field: *Field, value: attr.chtype) Error!void {
+    if (!validAttribute(value)) return error.BadArgument;
+    field.fore = value;
+}
+
+/// C field_back: the background attribute.
+pub fn fieldBack(field: *const Field) attr.chtype {
+    return field.back & attr.A_ATTRIBUTES;
+}
+
+/// C set_field_back.
+pub fn setFieldBack(field: *Field, value: attr.chtype) Error!void {
+    if (!validAttribute(value)) return error.BadArgument;
+    field.back = value;
+}
+
+/// C field_just: the justification.
+pub fn fieldJust(field: *const Field) i16 {
+    return field.just;
+}
+
+/// C set_field_just: one of the JUSTIFY_* values.
+pub fn setFieldJust(field: *Field, just: i16) Error!void {
+    switch (just) {
+        NO_JUSTIFICATION, JUSTIFY_LEFT, JUSTIFY_CENTER, JUSTIFY_RIGHT => {},
+        else => return error.BadArgument,
+    }
+    field.just = just;
+}
+
+/// C field_pad: the pad character.
+pub fn fieldPad(field: *const Field) u8 {
+    return field.pad;
+}
+
+/// C set_field_pad: the character must be printable.
+pub fn setFieldPad(field: *Field, pad: u8) Error!void {
+    if (!std.ascii.isPrint(pad)) return error.BadArgument;
+    field.pad = pad;
+}
+
+/// C field_status: whether buffer 0 was changed.
+pub fn fieldStatus(field: *const Field) bool {
+    return field.status & CHANGED != 0;
+}
+
+/// C set_field_status.
+pub fn setFieldStatus(field: *Field, changed: bool) void {
+    if (changed) {
+        field.status |= CHANGED;
+    } else {
+        field.status &= ~CHANGED;
+    }
+}
+
+/// C field_userptr: the application pointer stored on the field.
+pub fn fieldUserptr(field: *const Field) ?*anyopaque {
+    return field.usrptr;
+}
+
+/// C set_field_userptr.
+pub fn setFieldUserptr(field: *Field, ptr: ?*anyopaque) void {
+    field.usrptr = ptr;
+}
+
+/// C new_page: whether the field starts a new page.
+pub fn newPage(field: *const Field) bool {
+    return field.status & NEWPAGE != 0;
+}
+
+/// C set_new_page: only a disconnected field can change its page break.
+pub fn setNewPage(field: *Field, flag: bool) Error!void {
+    if (field.form != null) return error.Connected;
+    if (flag) {
+        field.status |= NEWPAGE;
+    } else {
+        field.status &= ~NEWPAGE;
+    }
+}
+
+/// C set_max_field: set the maximum growth of a dynamic field and refresh its
+/// _MAY_GROW status. Actual growth is not part of this slice.
+pub fn setMaxField(field: *Field, maxgrow: i32) Error!void {
+    if (maxgrow < 0) return error.BadArgument;
+
+    const single_line = field.isSingleLine();
+    if (maxgrow > 0) {
+        const limit: usize = if (single_line) field.dcols else field.drows;
+        const below = @as(usize, @intCast(maxgrow)) < limit;
+        if (below and field.opts & O_INPUT_LIMIT == 0) return error.BadArgument;
+    }
+
+    field.maxgrow = maxgrow;
+    if (maxgrow > 0 and field.opts & O_INPUT_LIMIT != 0 and
+        field.dcols > @as(usize, @intCast(maxgrow)))
+    {
+        field.dcols = @intCast(maxgrow);
+    }
+
+    field.status &= ~MAY_GROW;
+    if (field.opts & O_STATIC == 0) {
+        const can_grow = maxgrow == 0 or
+            (single_line and field.dcols < @as(usize, @intCast(maxgrow))) or
+            (!single_line and field.drows < @as(usize, @intCast(maxgrow)));
+        if (can_grow) field.status |= MAY_GROW;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -300,9 +718,22 @@ pub fn setFieldBuffer(field: *Field, buffer: usize, value: []const u8) Error!voi
     while (i < cells) : (i += 1) {
         if (i >= value.len or value[i] == 0) {
             @memset(slot[i..cells], ' ');
-            return;
+            break;
         }
         slot[i] = value[i];
+    }
+
+    // C set_field_buffer synchronizes buffer 0 and its linked fields, which
+    // marks them changed.
+    if (buffer == 0) markChanged(field);
+}
+
+/// C Synchronize_Field and Synchronize_Linked_Fields for the changed flag.
+fn markChanged(field: *Field) void {
+    field.status |= CHANGED;
+    var next = field.link orelse return;
+    while (next != field) : (next = next.link orelse next) {
+        next.status |= CHANGED;
     }
 }
 
@@ -331,24 +762,18 @@ pub fn newForm(allocator: std.mem.Allocator, fields: []*Field) !*Form {
         if (field.form != null) return error.Connected;
     }
 
-    var rows: usize = 0;
-    var cols: usize = 0;
-    for (fields) |field| {
-        if (field.top < 0 or field.left < 0) return error.BadArgument;
-        const bottom = std.math.add(usize, @intCast(field.top), field.rows) catch
-            return error.BadArgument;
-        const right = std.math.add(usize, @intCast(field.left), field.cols) catch
-            return error.BadArgument;
-        rows = @max(rows, bottom);
-        cols = @max(cols, right);
-    }
+    const size = try measureFields(fields);
+    const pages = try buildPages(allocator, fields);
+    errdefer allocator.free(pages);
 
     const form = try allocator.create(Form);
     errdefer allocator.destroy(form);
     form.* = .{
-        .rows = rows,
-        .cols = cols,
+        .rows = size.rows,
+        .cols = size.cols,
         .fields = fields,
+        .pages = pages,
+        .curpage = 0,
     };
 
     for (fields, 0..) |field, index| {
@@ -364,15 +789,117 @@ pub fn newForm(allocator: std.mem.Allocator, fields: []*Field) !*Form {
     return form;
 }
 
-/// C free_form: disconnect every field, release the field array and the form.
-/// The FIELD objects stay alive for the caller.
+/// C free_form: disconnect every field, release the field array, the pages and
+/// the form. The FIELD objects stay alive for the caller.
 pub fn freeForm(form: *Form, allocator: std.mem.Allocator) Error!void {
     if (form.isPosted()) return error.Posted;
     for (form.fields) |field| {
         if (field.form == form) field.form = null;
     }
     allocator.free(form.fields);
+    if (form.pages.len > 0) allocator.free(form.pages);
     allocator.destroy(form);
+}
+
+/// C Connect_Fields' form size: the furthest field edge, rejecting negative
+/// origins and overflow.
+fn measureFields(fields: []*Field) !struct { rows: usize, cols: usize } {
+    var rows: usize = 0;
+    var cols: usize = 0;
+    for (fields) |field| {
+        if (field.top < 0 or field.left < 0) return error.BadArgument;
+        const bottom = std.math.add(usize, @intCast(field.top), field.rows) catch
+            return error.BadArgument;
+        const right = std.math.add(usize, @intCast(field.left), field.cols) catch
+            return error.BadArgument;
+        rows = @max(rows, bottom);
+        cols = @max(cols, right);
+    }
+    return .{ .rows = rows, .cols = cols };
+}
+
+/// C Connect_Fields' page setup: a field with _NEWPAGE starts a new page.
+/// Assigns every field its page and returns the owned page ranges, which is
+/// empty when there are no fields.
+fn buildPages(allocator: std.mem.Allocator, fields: []*Field) ![]Page {
+    if (fields.len == 0) return &.{};
+
+    var count: usize = 1;
+    for (fields[1..]) |field| {
+        if (field.status & NEWPAGE != 0) count += 1;
+    }
+
+    const pages = try allocator.alloc(Page, count);
+    errdefer allocator.free(pages);
+
+    var page: usize = 0;
+    var start: usize = 0;
+    for (fields, 0..) |field, index| {
+        if (index > 0 and field.status & NEWPAGE != 0) {
+            pages[page] = .{ .pmin = start, .pmax = index - 1 };
+            page += 1;
+            start = index;
+        }
+        field.page = std.math.cast(i16, page) orelse return error.BadArgument;
+    }
+    pages[page] = .{ .pmin = start, .pmax = fields.len - 1 };
+    return pages;
+}
+
+/// C _nc_First_Active_Field: the first selectable field on a page, else the
+/// first visible one, else the page's first field.
+fn firstFieldOnPage(form: *Form, page: usize) ?*Field {
+    const range = form.pages[page];
+    const list = form.fields[range.pmin .. range.pmax + 1];
+    if (list.len == 0) return null;
+    for (list) |field| {
+        if (field.isSelectable()) return field;
+    }
+    for (list) |field| {
+        if (field.opts & O_VISIBLE != 0) return field;
+    }
+    return list[0];
+}
+
+/// C set_form_fields: replace the connected fields, taking ownership of
+/// `fields` on success. An empty array disconnects every field. Every new
+/// field must be disconnected (or already belong to this form) and appear
+/// once; on failure nothing changes.
+pub fn setFields(form: *Form, allocator: std.mem.Allocator, fields: []*Field) !void {
+    if (form.isPosted()) return error.Posted;
+
+    for (fields, 0..) |field, index| {
+        if (field.form) |owner| {
+            if (owner != form) return error.Connected;
+        }
+        for (fields[0..index]) |earlier| {
+            if (earlier == field) return error.Connected;
+        }
+    }
+
+    const size = try measureFields(fields);
+    const pages = try buildPages(allocator, fields);
+    errdefer if (pages.len > 0) allocator.free(pages);
+
+    const old_fields = form.fields;
+    const old_pages = form.pages;
+
+    for (old_fields) |field| {
+        if (field.form == form) field.form = null;
+    }
+    form.rows = size.rows;
+    form.cols = size.cols;
+    form.fields = fields;
+    form.pages = pages;
+    form.curpage = if (pages.len > 0) 0 else -1;
+    for (fields, 0..) |field, index| {
+        field.form = form;
+        field.index = index;
+    }
+    form.current = if (form.pages.len > 0) firstFieldOnPage(form, 0) else null;
+
+    if (old_fields.ptr != fields.ptr) allocator.free(old_fields);
+    if (old_pages.len > 0) allocator.free(old_pages);
 }
 
 // ---------------------------------------------------------------------------
@@ -404,7 +931,9 @@ fn renderField(win: *window.Window, field: *Field) Error!void {
     var row: usize = 0;
     while (row < field.rows) : (row += 1) {
         const start = row * field.dcols;
-        const text = field.buf[start..][0..field.cols];
+        // set_max_field with O_INPUT_LIMIT may shrink dcols below cols.
+        const width = @min(field.cols, field.dcols);
+        const text = field.buf[start..][0..width];
         const y = top + row;
         ops.wmove(win, @intCast(y), @intCast(left)) catch return error.NoRoom;
         addch.waddnstr(win, text, -1) catch |err| switch (err) {
@@ -796,4 +1325,280 @@ test "postForm writes a field that ends in the window corner" {
     try std.testing.expectEqual(@as(i32, 1), form.currow);
     try std.testing.expectEqual(@as(i32, 0), form.curcol);
     try unpostForm(form);
+}
+
+test "field attributes, justification, pad, status and userptr round-trip" {
+    const allocator = std.testing.allocator;
+    const field = try newField(allocator, 1, 4, 0, 0, 0, 0);
+    defer freeField(field, allocator) catch unreachable;
+
+    // Defaults match _nc_Default_Field.
+    try std.testing.expectEqual(attr.A_NORMAL, fieldFore(field));
+    try std.testing.expectEqual(attr.A_NORMAL, fieldBack(field));
+    try std.testing.expectEqual(@as(i16, NO_JUSTIFICATION), fieldJust(field));
+    try std.testing.expectEqual(@as(u8, ' '), fieldPad(field));
+    try std.testing.expect(!fieldStatus(field));
+    try std.testing.expectEqual(@as(?*anyopaque, null), fieldUserptr(field));
+    try std.testing.expect(!newPage(field));
+
+    try setFieldFore(field, attr.A_REVERSE | attr.A_BOLD);
+    try setFieldBack(field, attr.A_UNDERLINE);
+    try std.testing.expectEqual(attr.A_REVERSE | attr.A_BOLD, fieldFore(field));
+    try std.testing.expectEqual(attr.A_UNDERLINE, fieldBack(field));
+
+    // Character bits are not a valid attribute.
+    try std.testing.expectError(error.BadArgument, setFieldFore(field, 0x1));
+    try std.testing.expectError(error.BadArgument, setFieldBack(field, 0x1));
+
+    try setFieldJust(field, JUSTIFY_RIGHT);
+    try std.testing.expectEqual(@as(i16, JUSTIFY_RIGHT), fieldJust(field));
+    try std.testing.expectError(error.BadArgument, setFieldJust(field, 4));
+
+    try setFieldPad(field, '|');
+    try std.testing.expectEqual(@as(u8, '|'), fieldPad(field));
+    try std.testing.expectError(error.BadArgument, setFieldPad(field, 0x1));
+
+    setFieldStatus(field, true);
+    try std.testing.expect(fieldStatus(field));
+    setFieldStatus(field, false);
+    try std.testing.expect(!fieldStatus(field));
+
+    var payload: u32 = 7;
+    setFieldUserptr(field, &payload);
+    try std.testing.expectEqual(@as(?*anyopaque, &payload), fieldUserptr(field));
+
+    // Buffer 0 writes mark the field changed.
+    try setFieldBuffer(field, 0, "abc");
+    try std.testing.expect(fieldStatus(field));
+    setFieldStatus(field, false);
+    try setFieldBuffer(field, 0, "x");
+    try std.testing.expect(fieldStatus(field));
+}
+
+test "dupField copies attributes and linkField shares buffers" {
+    const allocator = std.testing.allocator;
+    var field: ?*Field = try newField(allocator, 1, 4, 0, 0, 0, 0);
+    defer if (field) |alive| freeField(alive, allocator) catch unreachable;
+    const original = field.?;
+
+    try setFieldFore(original, attr.A_BOLD);
+    try setFieldJust(original, JUSTIFY_CENTER);
+    try setFieldPad(original, '.');
+    var payload: u32 = 9;
+    setFieldUserptr(original, &payload);
+    try setMaxField(original, 0);
+
+    const copy = try dupField(original, allocator, 1, 2);
+    defer freeField(copy, allocator) catch unreachable;
+    try std.testing.expectEqual(attr.A_BOLD, fieldFore(copy));
+    try std.testing.expectEqual(@as(i16, JUSTIFY_CENTER), fieldJust(copy));
+    try std.testing.expectEqual(@as(u8, '.'), fieldPad(copy));
+    try std.testing.expectEqual(@as(?*anyopaque, &payload), fieldUserptr(copy));
+    try std.testing.expectEqual(@as(?*Field, null), copy.link);
+
+    const linked = try linkField(original, allocator, 2, 0);
+    defer freeField(linked, allocator) catch unreachable;
+    try std.testing.expectEqual(@as(i32, 2), linked.top);
+    try std.testing.expectEqual(original.buf.ptr, linked.buf.ptr);
+
+    try setFieldBuffer(original, 0, "hi");
+    try std.testing.expectEqualStrings("hi", getFieldBuffer(linked, 0).?[0..2]);
+    // The linked write marks the whole chain changed.
+    setFieldStatus(original, false);
+    setFieldStatus(linked, false);
+    try setFieldBuffer(linked, 0, "yo");
+    try std.testing.expect(fieldStatus(original));
+    try std.testing.expect(fieldStatus(linked));
+
+    // Freeing one chain member keeps the shared buffer for the other.
+    try freeField(original, allocator);
+    field = null;
+    try std.testing.expectEqualStrings("yo", getFieldBuffer(linked, 0).?[0..2]);
+}
+
+test "pages split at new-page fields and setFormPage moves the current field" {
+    const allocator = std.testing.allocator;
+    const first = try newField(allocator, 1, 2, 0, 0, 0, 0);
+    defer freeField(first, allocator) catch unreachable;
+    const second = try newField(allocator, 1, 2, 1, 0, 0, 0);
+    defer freeField(second, allocator) catch unreachable;
+    const third = try newField(allocator, 1, 2, 2, 0, 0, 0);
+    defer freeField(third, allocator) catch unreachable;
+
+    try setNewPage(second, true);
+    try std.testing.expect(newPage(second));
+
+    const list = try allocator.alloc(*Field, 3);
+    list[0] = first;
+    list[1] = second;
+    list[2] = third;
+    const form = try newForm(allocator, list);
+    defer freeForm(form, allocator) catch unreachable;
+
+    // A connected field cannot change its page break.
+    try std.testing.expectError(error.Connected, setNewPage(first, true));
+
+    try std.testing.expectEqual(@as(usize, 2), form.pages.len);
+    try std.testing.expectEqual(Page{ .pmin = 0, .pmax = 0 }, form.pages[0]);
+    try std.testing.expectEqual(Page{ .pmin = 1, .pmax = 2 }, form.pages[1]);
+    try std.testing.expectEqual(@as(i16, 0), first.page);
+    try std.testing.expectEqual(@as(i16, 1), second.page);
+    try std.testing.expectEqual(@as(i16, 1), third.page);
+    try std.testing.expectEqual(@as(i32, 0), form.formPage());
+
+    try form.setFormPage(1);
+    try std.testing.expectEqual(@as(i32, 1), form.formPage());
+    try std.testing.expectEqual(second, form.current.?);
+
+    try std.testing.expectError(error.BadArgument, form.setFormPage(2));
+    try std.testing.expectError(error.BadArgument, form.setFormPage(-1));
+    try std.testing.expectEqual(@as(i32, 1), form.formPage());
+
+    // Back to page 0 selects the first field there.
+    try form.setFormPage(0);
+    try std.testing.expectEqual(first, form.current.?);
+}
+
+test "setFields replaces the connected fields and an empty array disconnects" {
+    const allocator = std.testing.allocator;
+    const first = try newField(allocator, 1, 2, 0, 0, 0, 0);
+    defer freeField(first, allocator) catch unreachable;
+    const second = try newField(allocator, 1, 3, 1, 0, 0, 0);
+    defer freeField(second, allocator) catch unreachable;
+
+    const list = try allocator.alloc(*Field, 1);
+    list[0] = first;
+    const form = try newForm(allocator, list);
+    defer freeForm(form, allocator) catch unreachable;
+
+    const replacement = try allocator.alloc(*Field, 1);
+    replacement[0] = second;
+    try setFields(form, allocator, replacement);
+    try std.testing.expectEqual(@as(?*Form, null), first.form);
+    try std.testing.expectEqual(form, second.form.?);
+    try std.testing.expectEqual(second, form.current.?);
+    try std.testing.expectEqual(@as(usize, 1), form.fieldCount());
+    // The form grew to the new field's extent.
+    try std.testing.expectEqual(@as(usize, 2), form.rows);
+    try std.testing.expectEqual(@as(usize, 3), form.cols);
+
+    // A field connected to another form is refused and changes nothing.
+    const other_field = try newField(allocator, 1, 1, 0, 0, 0, 0);
+    const other_list = try allocator.alloc(*Field, 1);
+    other_list[0] = other_field;
+    const other = try newForm(allocator, other_list);
+    defer freeField(other_field, allocator) catch unreachable;
+    defer freeForm(other, allocator) catch unreachable;
+
+    const foreign = try allocator.alloc(*Field, 1);
+    foreign[0] = other_field;
+    try std.testing.expectError(error.Connected, setFields(form, allocator, foreign));
+    allocator.free(foreign);
+    try std.testing.expectEqual(second, form.current.?);
+
+    // NULL in C disconnects every field.
+    const empty = try allocator.alloc(*Field, 0);
+    try setFields(form, allocator, empty);
+    try std.testing.expectEqual(@as(?*Form, null), second.form);
+    try std.testing.expectEqual(@as(?*Field, null), form.current);
+    try std.testing.expectEqual(@as(i32, -1), form.formPage());
+    try std.testing.expectEqual(@as(usize, 0), form.fieldCount());
+}
+
+test "setMaxField tracks the may-grow status of dynamic fields" {
+    const allocator = std.testing.allocator;
+    const field = try newField(allocator, 1, 4, 0, 0, 0, 0);
+    defer freeField(field, allocator) catch unreachable;
+
+    // A static field rejects a maximum below its buffer width.
+    try std.testing.expectError(error.BadArgument, setMaxField(field, 2));
+    try std.testing.expectError(error.BadArgument, setMaxField(field, -1));
+
+    field.opts &= ~O_STATIC;
+    try setMaxField(field, 8);
+    try std.testing.expectEqual(@as(i32, 8), field.maxgrow);
+    try std.testing.expect(field.isGrowable());
+
+    // Zero means unlimited growth.
+    try setMaxField(field, 0);
+    try std.testing.expect(field.isGrowable());
+
+    // A maximum the field already fits stops growth.
+    try setMaxField(field, 4);
+    try std.testing.expect(!field.isGrowable());
+
+    // Back to static clears growth.
+    field.opts |= O_STATIC;
+    try setMaxField(field, 0);
+    try std.testing.expect(!field.isGrowable());
+}
+
+test "dataAhead reports off-screen rows of a posted multi-row field" {
+    const allocator = std.testing.allocator;
+    const win = try window.create(allocator, 6, 10, 0, 0, 0);
+    defer window.destroy(win, allocator);
+
+    const field = try newField(allocator, 1, 3, 0, 0, 1, 0);
+    defer freeField(field, allocator) catch unreachable;
+    const single = try newField(allocator, 1, 3, 3, 0, 0, 0);
+    defer freeField(single, allocator) catch unreachable;
+
+    const list = try allocator.alloc(*Field, 2);
+    list[0] = field;
+    list[1] = single;
+    const form = try newForm(allocator, list);
+    defer freeForm(form, allocator) catch unreachable;
+    try setFormWin(form, win);
+
+    // Not posted: no off-screen data is reported.
+    try std.testing.expect(!form.dataAhead());
+    try std.testing.expect(!form.dataBehind());
+
+    try postForm(form);
+    defer unpostForm(form) catch {};
+    // The off-screen row starts blank.
+    try std.testing.expect(!form.dataAhead());
+
+    // Six cells fill both buffer rows, the second one off-screen.
+    try setFieldBuffer(field, 0, "abcdef");
+    try std.testing.expect(form.dataAhead());
+
+    // A single-line field has no hidden columns.
+    try form.setCurrentField(single);
+    try setFieldBuffer(single, 0, "xyz");
+    try std.testing.expect(!form.dataAhead());
+}
+
+test "form options, hooks and userptr round-trip" {
+    const allocator = std.testing.allocator;
+    const field = try newField(allocator, 1, 2, 0, 0, 0, 0);
+    defer freeField(field, allocator) catch unreachable;
+    const list = try allocator.alloc(*Field, 1);
+    list[0] = field;
+    const form = try newForm(allocator, list);
+    defer freeForm(form, allocator) catch unreachable;
+
+    try std.testing.expectEqual(ALL_FORM_OPTS, form.formOpts());
+    form.setFormOpts(0);
+    try std.testing.expectEqual(@as(FormOptions, 0), form.formOpts());
+    form.formOptsOn(O_NL_OVERLOAD);
+    try std.testing.expectEqual(O_NL_OVERLOAD, form.formOpts());
+    form.formOptsOff(O_NL_OVERLOAD);
+    try std.testing.expectEqual(@as(FormOptions, 0), form.formOpts());
+    // Unknown bits are dropped, as the C implementation masks them.
+    form.setFormOpts(0xff);
+    try std.testing.expectEqual(ALL_FORM_OPTS, form.formOpts());
+
+    const Hooks = struct {
+        fn call(_: *Form) callconv(.c) void {}
+    };
+    form.setFormInit(Hooks.call);
+    form.setFieldTerm(Hooks.call);
+    try std.testing.expectEqual(@as(?FormHook, Hooks.call), form.formInit());
+    try std.testing.expectEqual(@as(?FormHook, Hooks.call), form.fieldTerm());
+    try std.testing.expectEqual(@as(?FormHook, null), form.formTerm());
+
+    var payload: u32 = 3;
+    form.setFormUserptr(&payload);
+    try std.testing.expectEqual(@as(?*anyopaque, &payload), form.formUserptr());
 }
