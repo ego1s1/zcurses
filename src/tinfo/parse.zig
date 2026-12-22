@@ -1687,6 +1687,9 @@ test "terminfo.src xterm-256color chain resolves like the compiled entry" {
     const source_path = "/Users/priyanshu/git/ncurses/misc/terminfo.src";
     const compiled_path = "/usr/share/terminfo/78/xterm-256color";
 
+    std.Io.Dir.cwd().access(testing.io, source_path, .{}) catch return error.SkipZigTest;
+    std.Io.Dir.cwd().access(testing.io, compiled_path, .{}) catch return error.SkipZigTest;
+
     const source = try std.Io.Dir.cwd().readFileAlloc(
         testing.io,
         source_path,

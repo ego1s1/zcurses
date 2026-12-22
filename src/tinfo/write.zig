@@ -305,12 +305,12 @@ test "system entries rewrite byte-identically" {
     var buf: [tt.MAX_ENTRY_SIZE2]u8 = undefined;
 
     for (paths) |path| {
-        const bytes = try std.Io.Dir.cwd().readFileAlloc(
+        const bytes = std.Io.Dir.cwd().readFileAlloc(
             testing.io,
             path,
             testing.allocator,
             .limited(1 << 20),
-        );
+        ) catch return error.SkipZigTest;
         defer testing.allocator.free(bytes);
 
         const entry = try reader.parseEntry(bytes);
