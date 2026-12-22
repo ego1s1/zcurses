@@ -22,6 +22,9 @@ pub const Cap = struct {
     kind: Kind,
     /// Position within the kind-specific table, as emitted by MKterm.h.awk.
     index: u16,
+    /// True after the `%%-STOP-HERE-%%` marker: MKterm.h.awk emits those
+    /// capabilities inside `#ifdef __INTERNAL_CAPS_VISIBLE`.
+    internal: bool = false,
 };
 
 pub const Counts = struct {
@@ -49,17 +52,25 @@ pub fn parse(allocator: Allocator, inputs: []const []const u8) !Table {
     }
 
     var counts: Counts = .{};
+    var internal = false;
     for (inputs) |input| {
         var lines = std.mem.splitScalar(u8, input, '\n');
         while (lines.next()) |raw_line| {
             const line = std.mem.trim(u8, raw_line, " \t\r");
-            if (line.len == 0 or line[0] == '#') continue;
+            if (line.len == 0) continue;
 
             var fields = std.mem.tokenizeAny(u8, line, " \t\r");
             const name = fields.next() orelse continue;
+            const second = fields.next() orelse continue;
+            // MKterm.h.awk opens the internal-capability block at this marker,
+            // which the Caps file carries as a comment.
+            if (std.mem.eql(u8, second, "%%-STOP-HERE-%%")) {
+                internal = true;
+                continue;
+            }
+            if (line[0] == '#') continue;
             if (std.mem.eql(u8, name, "used_by") or std.mem.eql(u8, name, "userdef")) continue;
 
-            _ = fields.next() orelse continue;
             const type_name = fields.next() orelse continue;
             const kind: Kind = if (std.mem.eql(u8, type_name, "bool"))
                 .bool
@@ -93,6 +104,7 @@ pub fn parse(allocator: Allocator, inputs: []const []const u8) !Table {
                 .name = try allocator.dupe(u8, name),
                 .kind = kind,
                 .index = index,
+                .internal = internal,
             });
         }
     }
@@ -146,14 +158,16 @@ fn kindLiteral(kind: Kind) []const u8 {
     };
 }
 
-/// C type of a capability variable, matching the TERMTYPE array element:
-/// NCURSES_SBOOL for Booleans, short for Numbers, char * for Strings.
-fn capDeclType(kind: Kind) []const u8 {
-    return switch (kind) {
-        .bool => "NCURSES_SBOOL",
-        .number => "short",
-        .string => "char *",
+/// One MKterm.h.awk capability line, e.g. `#define max_pairs CUR Numbers[14]`.
+fn emitCapMacro(writer: *std.Io.Writer, cap: Cap) !void {
+    try writer.print("#define {s}", .{cap.name});
+    if (cap.name.len < 30) try writer.splatByteAll(' ', 30 - cap.name.len);
+    const array_name = switch (cap.kind) {
+        .bool => "Booleans",
+        .number => "Numbers",
+        .string => "Strings",
     };
+    try writer.print(" CUR {s}[{d}]\n", .{ array_name, cap.index });
 }
 
 pub fn emitTermH(writer: *std.Io.Writer, table: Table) !void {
@@ -187,7 +201,20 @@ pub fn emitTermH(writer: *std.Io.Writer, table: Table) !void {
         \\
         \\#ifndef __NCURSES_H
         \\typedef struct screen SCREEN;
+        \\
+        \\#if 1
+        \\#undef  NCURSES_SP_FUNCS
+        \\#define NCURSES_SP_FUNCS 20230311
+        \\#undef  NCURSES_SP_NAME
+        \\#define NCURSES_SP_NAME(name) name##_sp
+        \\
+        \\/* Define the sp-funcs helper function */
+        \\#undef  NCURSES_SP_OUTC
+        \\#define NCURSES_SP_OUTC NCURSES_SP_NAME(NCURSES_OUTC)
+        \\typedef int (*NCURSES_SP_OUTC)(SCREEN*, int);
         \\#endif
+        \\
+        \\#endif /* __NCURSES_H */
         \\
         \\#ifdef __cplusplus
         \\extern "C" {
@@ -231,21 +258,17 @@ pub fn emitTermH(writer: *std.Io.Writer, table: Table) !void {
         \\
         \\#define CUR ((TERMTYPE *)(cur_term))->
         \\
-        \\#ifdef __INTERNAL_CAPS_VISIBLE
-        \\
     );
 
+    // Standard capabilities are plain macros, as upstream term.h emits them.
     for (table.caps) |cap| {
-        try writer.print("#define {s}", .{cap.name});
-        if (cap.name.len < 30) try writer.splatByteAll(' ', 30 - cap.name.len);
-        const array_name = switch (cap.kind) {
-            .bool => "Booleans",
-            .number => "Numbers",
-            .string => "Strings",
-        };
-        try writer.print(" CUR {s}[{d}]\n", .{ array_name, cap.index });
+        if (!cap.internal) try emitCapMacro(writer, cap);
     }
 
+    try writer.writeAll("\n#ifdef __INTERNAL_CAPS_VISIBLE\n\n");
+    for (table.caps) |cap| {
+        if (cap.internal) try emitCapMacro(writer, cap);
+    }
     try writer.writeAll("\n#endif /* __INTERNAL_CAPS_VISIBLE */\n\n");
     try writer.print("#define BOOLWRITE {d}\n#define NUMWRITE  {d}\n#define STRWRITE  {d}\n", .{
         table.counts.bool_count,
@@ -310,15 +333,6 @@ pub fn emitTermH(writer: *std.Io.Writer, table: Table) !void {
         \\
     );
 
-    // One variable per capability, typed like the matching TERMTYPE array
-    // element. The definitions land in the library separately; this header
-    // only declares them. __INTERNAL_CAPS_VISIBLE keeps the CUR macros.
-    try writer.writeAll("#ifndef __INTERNAL_CAPS_VISIBLE\n");
-    for (table.caps) |cap| {
-        try writer.print("extern NCURSES_EXPORT_VAR({s}) {s};\n", .{ capDeclType(cap.kind), cap.name });
-    }
-    try writer.writeAll("#endif /* !__INTERNAL_CAPS_VISIBLE */\n");
-
     try writer.writeAll(
         \\
         \\extern NCURSES_EXPORT_VAR(NCURSES_CONST char * const ) boolnames[];
@@ -365,6 +379,42 @@ pub fn emitTermH(writer: *std.Io.Writer, table: Table) !void {
         \\extern NCURSES_EXPORT(int) vidattr(chtype);
         \\extern NCURSES_EXPORT(attr_t) term_attrs(void);
         \\#endif /* __NCURSES_H */
+        \\
+        \\/*
+        \\ * Screened forms of the terminfo entry points. Forms and guards follow
+        \\ * the system headers: term.h for the terminfo/termcap set, curses.h for
+        \\ * the mode queries, unctrl.h for unctrl_sp.
+        \\ */
+        \\#if defined(NCURSES_SP_FUNCS) && (NCURSES_SP_FUNCS != 0)
+        \\
+        \\extern NCURSES_EXPORT(char *)  NCURSES_SP_NAME(tigetstr) (SCREEN*, const char *);
+        \\extern NCURSES_EXPORT(int)     NCURSES_SP_NAME(putp) (SCREEN*, const char *);
+        \\extern NCURSES_EXPORT(int)     NCURSES_SP_NAME(tigetflag) (SCREEN*, const char *);
+        \\extern NCURSES_EXPORT(int)     NCURSES_SP_NAME(tigetnum) (SCREEN*, const char *);
+        \\
+        \\/* termcap database emulation (XPG4 uses const only for 2nd param of tgetent) */
+        \\extern NCURSES_EXPORT(char *)  NCURSES_SP_NAME(tgetstr) (SCREEN*, const char *, char **);
+        \\extern NCURSES_EXPORT(int)     NCURSES_SP_NAME(tgetent) (SCREEN*, char *, const char *);
+        \\extern NCURSES_EXPORT(int)     NCURSES_SP_NAME(tgetflag) (SCREEN*, const char *);
+        \\extern NCURSES_EXPORT(int)     NCURSES_SP_NAME(tgetnum) (SCREEN*, const char *);
+        \\extern NCURSES_EXPORT(int)     NCURSES_SP_NAME(tputs) (SCREEN*, const char *, int, NCURSES_SP_OUTC);
+        \\
+        \\extern NCURSES_EXPORT(TERMINAL *) NCURSES_SP_NAME(set_curterm) (SCREEN*, TERMINAL *);
+        \\extern NCURSES_EXPORT(int)     NCURSES_SP_NAME(del_curterm) (SCREEN*, TERMINAL *);
+        \\
+        \\extern NCURSES_EXPORT(int)     NCURSES_SP_NAME(restartterm) (SCREEN*, NCURSES_CONST char *, int, int *);
+        \\
+        \\extern NCURSES_EXPORT(int) NCURSES_SP_NAME(is_cbreak) (SCREEN*);
+        \\extern NCURSES_EXPORT(int) NCURSES_SP_NAME(is_echo) (SCREEN*);
+        \\extern NCURSES_EXPORT(int) NCURSES_SP_NAME(is_nl) (SCREEN*);
+        \\extern NCURSES_EXPORT(int) NCURSES_SP_NAME(is_raw) (SCREEN*);
+        \\
+        \\/* chtype comes from curses.h, which includes unctrl.h */
+        \\#if defined(__NCURSES_H)
+        \\extern NCURSES_EXPORT(NCURSES_CONST char *) NCURSES_SP_NAME(unctrl) (SCREEN*, chtype);
+        \\#endif
+        \\
+        \\#endif /* NCURSES_SP_FUNCS */
         \\
         \\extern GCC_NORETURN NCURSES_EXPORT(void) exit_terminfo(int);
         \\
@@ -473,6 +523,9 @@ test "parser follows MKterm.h.awk selection and indexing" {
         try std.testing.expectEqual(want.kind, got.kind);
         try std.testing.expectEqual(want.index, got.index);
     }
+    // Only memory_lock follows the stop marker.
+    try std.testing.expect(!table.caps[0].internal);
+    try std.testing.expect(table.caps[table.caps.len - 1].internal);
 }
 
 test "parser spans multiple inputs in order" {
@@ -524,7 +577,30 @@ test "term header emitter writes counts and capability macros" {
     try std.testing.expect(std.mem.indexOf(u8, source, "#define bell                           CUR Strings[0]\n") != null);
 }
 
-test "term header emitter declares termios, capability variables and API" {
+test "term header emits capabilities as macros, not extern variables" {
+    var table = try parse(std.testing.allocator, &.{fixture});
+    defer table.deinit(std.testing.allocator);
+
+    var header: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer header.deinit();
+    try emitTermH(&header.writer, table);
+    const source = header.written();
+
+    // Capabilities are macros, as upstream term.h defines them. The exported
+    // variables stay in the library; the header does not declare them.
+    try std.testing.expect(std.mem.indexOf(u8, source, "#define auto_left_margin               CUR Booleans[0]\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, source, "extern NCURSES_EXPORT_VAR(NCURSES_SBOOL) auto_left_margin;") == null);
+    try std.testing.expect(std.mem.indexOf(u8, source, "extern NCURSES_EXPORT_VAR(short) columns;") == null);
+    try std.testing.expect(std.mem.indexOf(u8, source, "extern NCURSES_EXPORT_VAR(char *) bell;") == null);
+
+    // Post-marker capabilities stay behind __INTERNAL_CAPS_VISIBLE.
+    const guard = std.mem.indexOf(u8, source, "#ifdef __INTERNAL_CAPS_VISIBLE").?;
+    const memory_lock = std.mem.indexOf(u8, source, "#define memory_lock").?;
+    const guard_end = std.mem.indexOfPos(u8, source, guard, "#endif /* __INTERNAL_CAPS_VISIBLE */").?;
+    try std.testing.expect(guard < memory_lock and memory_lock < guard_end);
+}
+
+test "term header declares termios and the screened terminfo API" {
     var table = try parse(std.testing.allocator, &.{fixture});
     defer table.deinit(std.testing.allocator);
 
@@ -537,14 +613,17 @@ test "term header emitter declares termios, capability variables and API" {
     try std.testing.expect(std.mem.indexOf(u8, source, "#include <termios.h>") != null);
     try std.testing.expect(std.mem.indexOf(u8, source, "#define TTY struct termios") != null);
 
-    // One variable per capability, typed by kind.
-    try std.testing.expect(std.mem.indexOf(u8, source, "extern NCURSES_EXPORT_VAR(NCURSES_SBOOL) auto_left_margin;\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, source, "extern NCURSES_EXPORT_VAR(short) columns;\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, source, "extern NCURSES_EXPORT_VAR(char *) bell;\n") != null);
-
     // Name/code/fname tables and terminfo entry points.
     try std.testing.expect(std.mem.indexOf(u8, source, "extern NCURSES_EXPORT_VAR(NCURSES_CONST char * const ) boolfnames[];\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, source, "extern NCURSES_EXPORT(int) setupterm(const char *, int, int *);\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, source, "extern NCURSES_EXPORT(int) tputs(const char *, int, int (*)(int));\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, source, "extern GCC_NORETURN NCURSES_EXPORT(void) exit_terminfo(int);\n") != null);
+
+    // Screened entry points use the system header forms.
+    try std.testing.expect(std.mem.indexOf(u8, source, "extern NCURSES_EXPORT(char *)  NCURSES_SP_NAME(tigetstr) (SCREEN*, const char *);\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, source, "extern NCURSES_EXPORT(int)     NCURSES_SP_NAME(tgetent) (SCREEN*, char *, const char *);\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, source, "extern NCURSES_EXPORT(int)     NCURSES_SP_NAME(tputs) (SCREEN*, const char *, int, NCURSES_SP_OUTC);\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, source, "extern NCURSES_EXPORT(TERMINAL *) NCURSES_SP_NAME(set_curterm) (SCREEN*, TERMINAL *);\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, source, "extern NCURSES_EXPORT(int) NCURSES_SP_NAME(is_cbreak) (SCREEN*);\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, source, "extern NCURSES_EXPORT(NCURSES_CONST char *) NCURSES_SP_NAME(unctrl) (SCREEN*, chtype);\n") != null);
 }

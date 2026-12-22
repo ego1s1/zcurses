@@ -11,8 +11,9 @@
 //! - set_curterm/del_curterm swap and release that installed entry;
 //! - tgetflag/tgetnum/tgetstr read it through the termcap naming of
 //!   src/tinfo/termcap_shim.zig;
-//! - tgetent resolves like setupterm and then builds a termcap-format entry
-//!   string from the installed Termtype;
+//! - tgetent resolves like setupterm, installing the entry when a screen is
+//!   current and otherwise keeping it as the global termcap terminal, then
+//!   builds a termcap-format entry string from the resulting Termtype;
 //! - tputs and tgoto go through the merged src/tinfo/tputs.zig, and
 //!   tiparm_s/tiscan_s through src/tinfo/tparm.zig;
 //! - the is_* predicates read the SCREEN mode flags that raw/cbreak/echo/nl
@@ -24,7 +25,8 @@
 //! Known gaps against the C library, all from merged state this shim cannot
 //! reach:
 //! - C keeps a global `cur_term` independent of any SCREEN. This build keeps
-//!   terminal state only on a current SCREEN, so setupterm without one fails
+//!   terminal state on a current SCREEN, and tgetent keeps its own screenless
+//!   entry for the termcap lookups; setupterm without a SCREEN still fails,
 //!   and set_curterm/del_curterm work on the installed entry.
 //! - set_curterm returns a one-deep static copy of the previous entry; C
 //!   returns the caller's still-allocated TERMINAL. The copy is overwritten by
@@ -36,8 +38,10 @@
 //!   screen has none yet, so it never clobbers the shell mode endwin restores.
 //! - `errret` follows ncurses: 1 found, 0 not found, -1 database or TERM
 //!   error. The setupterm man page documents the same values.
-//! - tgetent assumes termcap's 1024-byte caller buffer and returns -1 rather
-//!   than overrun it; C ncurses ignores the buffer entirely.
+//! - tgetent assumes termcap's 1024-byte caller buffer: an entry that does not
+//!   fit is truncated at a capability boundary rather than overrunning it, and
+//!   the found status is still reported, as C ncurses ignores the buffer
+//!   entirely and returns setupterm's result.
 //! - tgoto passes at most one byte of the BC (cursor-left) capability, the
 //!   merged TgotoOptions limit.
 //! - unctrl formats into one static buffer, so only the last result stays
@@ -107,9 +111,27 @@ fn borrowedCString(bytes: []const u8) [*:0]u8 {
     return @ptrCast(@constCast(bytes.ptr));
 }
 
+/// C termcap's global terminal state. C keeps `cur_term` outside any SCREEN:
+/// tgetent's setupterm call sets it and tgetflag/tgetnum/tgetstr/tgoto/tputs
+/// read it until the next tgetent. This build stores the entry of the last
+/// screenless tgetent here, in an arena reset on each call, so capability
+/// pointers stay valid only until the next tgetent, like termcap's static
+/// buffer.
+var termcap_arena: std.heap.ArenaAllocator = .init(std.heap.c_allocator);
+var termcap_term: ?Termtype = null;
+
+/// Drop the screenless termcap terminal. tgetent replaces it on the next
+/// call; tests clear it to return to the no-terminal state.
+fn clearTermcapTerm() void {
+    _ = termcap_arena.reset(.free_all);
+    termcap_term = null;
+}
+
 fn currentTerm() ?*Termtype {
-    const sp = lifecycle.currentScreen() orelse return null;
-    if (sp.termtype) |*value| return value;
+    if (lifecycle.currentScreen()) |sp| {
+        if (sp.termtype) |*value| return value;
+    }
+    if (termcap_term) |*value| return value;
     return null;
 }
 
@@ -684,6 +706,12 @@ fn writeTermcapEntry(writer: *std.Io.Writer, term: *const Termtype) std.Io.Write
 
 /// Copy the serialized entry into the caller's buffer. A null buffer only
 /// reports whether the entry exists, like GNU termcap.
+///
+/// tgetent has no length argument, so the caller's buffer is assumed to be
+/// termcap's conventional 1024 bytes. An entry that does not fit is cut at
+/// the last complete capability instead of overrunning the buffer; the
+/// return still reports that the terminal was found, matching C ncurses,
+/// which ignores `bufp` entirely and returns setupterm's result.
 fn writeTermcapBuffer(bufp: ?[*]u8, term: *const Termtype) c_int {
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
@@ -691,9 +719,15 @@ fn writeTermcapBuffer(bufp: ?[*]u8, term: *const Termtype) c_int {
     const text = out.written();
 
     const target = bufp orelse return TGETENT_YES;
-    if (text.len + 1 > TERMCAP_BUFFER_SIZE) return TGETENT_ERR;
-    @memcpy(target[0..text.len], text);
-    target[text.len] = 0;
+    const room = TERMCAP_BUFFER_SIZE - 1;
+    var length = text.len;
+    if (length > room) {
+        // Keep whole capabilities: every one ends with ':'.
+        length = std.mem.lastIndexOfScalar(u8, text[0..room], ':') orelse 0;
+        if (length != 0) length += 1;
+    }
+    @memcpy(target[0..length], text[0..length]);
+    target[length] = 0;
     return TGETENT_YES;
 }
 
@@ -732,16 +766,18 @@ export fn tgetent(bufp: ?[*]u8, name: ?[*:0]const u8) callconv(.c) c_int {
         return writeTermcapBuffer(bufp, term);
     }
 
-    // No screen to install into: resolve into an arena just long enough to
-    // serialize the entry.
-    var arena_state = std.heap.ArenaAllocator.init(allocator);
-    defer arena_state.deinit();
-    const term = setup.setupTerm(arena_state.allocator(), processIo(), environment(), requested) catch |err| {
+    // No screen to install into: resolve into the termcap arena and keep the
+    // entry current for tgetflag/tgetnum/tgetstr, as C's setupterm call keeps
+    // cur_term. The next call invalidates the previous entry.
+    _ = termcap_arena.reset(.retain_capacity);
+    termcap_term = null;
+    const term = setup.setupTerm(termcap_arena.allocator(), processIo(), environment(), requested) catch |err| {
         return switch (err) {
             error.NotFound, error.InvalidName => TGETENT_NO,
             else => TGETENT_ERR,
         };
     };
+    termcap_term = term;
     return writeTermcapBuffer(bufp, &term);
 }
 
@@ -1132,6 +1168,7 @@ test "is_cbreak, is_echo, is_nl and is_raw read the screen flags" {
 
 test "termcap typed lookups follow the C conventions" {
     lifecycle.setCurrentScreen(null);
+    clearTermcapTerm();
     try testing.expectEqual(@as(c_int, 0), tgetflag("am"));
     try testing.expectEqual(@as(c_int, -1), tgetnum("co"));
     try testing.expectEqual(@as(?[*:0]u8, null), tgetstr("cm", null));
@@ -1397,15 +1434,47 @@ test "tgetent builds a termcap entry from the current termtype" {
     try testing.expectEqual(@as(c_int, 0), tgetent(&buffer, "zz-no-such-term"));
 }
 
-test "tgetent returns -1 when the entry does not fit the termcap buffer" {
+test "tgetent truncates an oversized entry to the termcap buffer" {
     const sp = try testScreen("big-term");
     defer releaseTestScreen(sp);
     const term = &sp.termtype.?;
     // Fill every string slot with a long value so the entry passes 1024.
     for (&term.strings) |*slot| slot.* = .{ .value = "0123456789abcdef" };
 
+    var full: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer full.deinit();
+    try writeTermcapEntry(&full.writer, term);
+    const text = full.written();
+    try testing.expect(text.len > TERMCAP_BUFFER_SIZE - 1);
+
+    // One guard byte past the conventional buffer must stay untouched.
+    var buffer: [TERMCAP_BUFFER_SIZE + 16]u8 = @splat(0xaa);
+    try testing.expectEqual(@as(c_int, 1), tgetent(&buffer, "big-term"));
+    const entry = std.mem.sliceTo(buffer[0..TERMCAP_BUFFER_SIZE], 0);
+    // The kept text is a prefix cut at a capability boundary.
+    try testing.expectEqual(text[entry.len - 1], @as(u8, ':'));
+    try testing.expectEqualStrings(text[0..entry.len], entry);
+    for (buffer[TERMCAP_BUFFER_SIZE..]) |byte| try testing.expectEqual(@as(u8, 0xaa), byte);
+}
+
+test "tgetent resolves a named entry without a screen" {
+    lifecycle.setCurrentScreen(null);
+    clearTermcapTerm();
     var buffer: [TERMCAP_BUFFER_SIZE]u8 = @splat(0);
-    try testing.expectEqual(@as(c_int, -1), tgetent(&buffer, "big-term"));
+
+    // The merged search reads the system database, then the built-in fallback.
+    try testing.expectEqual(@as(c_int, 1), tgetent(&buffer, "xterm-256color"));
+    try testing.expect(buffer[0] != 0);
+
+    // Like C's cur_term, the entry stays current for the termcap lookups.
+    try testing.expect(tgetnum("li") > 0);
+    try testing.expect(tgetnum("co") > 0);
+    try testing.expect(tgetstr("cm", null) != null);
+
+    // An unknown name is 0 (not found), not an error, and clears the entry.
+    try testing.expectEqual(@as(c_int, 0), tgetent(&buffer, "zz-no-such-term"));
+    try testing.expectEqual(@as(c_int, -1), tgetnum("li"));
+    try testing.expectEqual(@as(?[*:0]u8, null), tgetstr("cm", null));
 }
 
 /// termname is exported by cabi/terminfo.zig; call it through the C ABI.
