@@ -2,6 +2,33 @@ const std = @import("std");
 
 pub const version: std.SemanticVersion = .{ .major = 6, .minor = 4, .patch = 0 };
 
+/// menu.h and form.h include <eti.h>, which ncurses installs beside them.
+/// This tree vendors both headers, so the shared error-code header is
+/// installed too.
+const eti_h_source =
+    \\/* Error codes shared by the ncurses form and menu libraries (eti.h). */
+    \\#ifndef NCURSES_ETI_H_incl
+    \\#define NCURSES_ETI_H_incl 1
+    \\
+    \\#define E_OK (0)
+    \\#define E_SYSTEM_ERROR (-1)
+    \\#define E_BAD_ARGUMENT (-2)
+    \\#define E_POSTED (-3)
+    \\#define E_CONNECTED (-4)
+    \\#define E_BAD_STATE (-5)
+    \\#define E_NO_ROOM (-6)
+    \\#define E_NOT_POSTED (-7)
+    \\#define E_UNKNOWN_COMMAND (-8)
+    \\#define E_NO_MATCH (-9)
+    \\#define E_NOT_SELECTABLE (-10)
+    \\#define E_NOT_CONNECTED (-11)
+    \\#define E_REQUEST_DENIED (-12)
+    \\#define E_INVALID_FIELD (-13)
+    \\#define E_CURRENT (-14)
+    \\
+    \\#endif
+;
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -122,12 +149,58 @@ pub fn build(b: *std.Build) void {
     }
     b.installArtifact(panel_dynamic_lib);
 
+    // The menu C API is its own library too, as in ncurses: libmenuw over the
+    // merged menu implementation, linked against libncursesw for the WINDOW
+    // layer it posts into. Menu symbols are never part of libncursesw.
+    const menu_mod = b.createModule(.{
+        .root_source_file = b.path("src/cabi/menu.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "zcurses", .module = mod },
+        },
+    });
+    menu_mod.addOptions("build_options", build_options);
+    menu_mod.addAnonymousImport("caps_table", .{
+        .root_source_file = caps_zig,
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const menu_static_lib = b.addLibrary(.{
+        .name = "menuw",
+        .linkage = .static,
+        .root_module = menu_mod,
+        .version = version,
+    });
+    b.installArtifact(menu_static_lib);
+
+    const menu_dynamic_lib = b.addLibrary(.{
+        .name = "menuw",
+        .linkage = .dynamic,
+        .root_module = menu_mod,
+        .version = version,
+    });
+    // Resolve the WINDOW layer at run time from the ncursesw library this one
+    // extends, never by copying it in.
+    menu_dynamic_lib.root_module.linkLibrary(dynamic_lib);
+    if (target.result.os.tag == .macos) {
+        menu_dynamic_lib.install_name = "@rpath/libmenuw.6.dylib";
+    }
+    b.installArtifact(menu_dynamic_lib);
+
     // Public headers: term.h is generated above, the rest are vendored from
     // the C ncurses 6.4 build so applications compile against the same API.
     for ([_][]const u8{ "curses.h", "ncurses_dll.h", "unctrl.h", "panel.h", "menu.h", "form.h" }) |header| {
         const install_header = b.addInstallHeaderFile(b.path(b.fmt("include/{s}", .{header})), header);
         b.getInstallStep().dependOn(&install_header.step);
     }
+
+    const eti_headers = b.addWriteFiles();
+    const eti_h = eti_headers.add("eti.h", eti_h_source);
+    const install_eti_h = b.addInstallHeaderFile(eti_h, "eti.h");
+    b.getInstallStep().dependOn(&install_eti_h.step);
 
     // pkgconfig file and ncursesw6-config script. Both are relocatable, so
     // they are installed verbatim instead of being substituted per prefix.
@@ -260,6 +333,21 @@ pub fn build(b: *std.Build) void {
     panel_diff_quiet.addArg("--list");
     panel_diff_quiet.addArg("none");
 
+    // Menu library gate: its own baseline, and no stub table because menu
+    // symbols are implemented in libmenuw, not in the ncursesw shim.
+    const menu_diff = addSymbolDiff(b, menu_dynamic_lib);
+    menu_diff.addArg("--baseline");
+    menu_diff.addFileArg(b.path("tools/baseline/libmenuw6-homebrew-macos-arm64.txt"));
+    menu_diff.addArg("--no-stubs");
+    diff_step.dependOn(&menu_diff.step);
+
+    const menu_diff_quiet = addSymbolDiff(b, menu_dynamic_lib);
+    menu_diff_quiet.addArg("--baseline");
+    menu_diff_quiet.addFileArg(b.path("tools/baseline/libmenuw6-homebrew-macos-arm64.txt"));
+    menu_diff_quiet.addArg("--no-stubs");
+    menu_diff_quiet.addArg("--list");
+    menu_diff_quiet.addArg("none");
+
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
@@ -268,6 +356,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_caps_gen_tests.step);
     test_step.dependOn(&diff_quiet.step);
     test_step.dependOn(&panel_diff_quiet.step);
+    test_step.dependOn(&menu_diff_quiet.step);
 }
 
 fn addSymbolDiff(b: *std.Build, lib: *std.Build.Step.Compile) *std.Build.Step.Run {
