@@ -15,4 +15,5 @@ cabi/slk.zig
 cabi/extcolor.zig
 cabi/misc2.zig
 cabi/ripoff.zig
+cabi/sp.zig
 cabi/tinfoquery.zig
