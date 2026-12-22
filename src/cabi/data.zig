@@ -36,7 +36,8 @@
 //!   C fills them in start_color().
 //! - acs_map holds the portable ASCII fallback. The terminfo acs_chars
 //!   capability is not consumed because the core has no ACS initialization
-//!   yet.
+//!   yet. _nc_wacs is the static Unicode table instead of C's lazily
+//!   allocated, locale-dependent one.
 //! - The capability variables mirror the current TERMTYPE at publish time
 //!   (setupterm, set_curterm, restartterm and screen selection). They are
 //!   snapshots, not aliases: C's macros read cur_term live, so a program that
@@ -48,6 +49,8 @@ const fallback = @import("../gen/fallback.zig");
 const capnames = @import("../progs/capnames.zig");
 const parse = @import("../tinfo/parse.zig");
 const termtype = @import("../tinfo/termtype.zig");
+const tries = @import("../input/tries.zig");
+const cell = @import("../core/cell.zig");
 const screen = @import("../core/screen.zig");
 const window = @import("../core/window.zig");
 
@@ -128,6 +131,108 @@ fn initAcsMap() [128]chtype {
     map['.'] = 'v'; // ACS_DARROW
     map['-'] = '^'; // ACS_UARROW
     return map;
+}
+
+/// C `_nc_wacs`: the wide alternative character set, a `cchar_t *` indexed by
+/// the ACS_* codes. C zeroes the pointer and fills it in `_nc_init_wacs()`
+/// when a screen is set up. The merged core has no ACS initialization, so the
+/// pointer starts at a static table and is never replaced.
+export var _nc_wacs: ?*cell.cchar_t = &wacs_map[0];
+
+/// Wide-ACS table with the contents `_nc_init_wacs()` writes in a UTF-8
+/// locale: the Unicode equivalent of each code, A_NORMAL, pair 0. Codes the C
+/// table does not name stay zero, as its typeCalloc array leaves them.
+var wacs_map: [128]cell.cchar_t = initWacsMap();
+
+fn initWacsMap() [128]cell.cchar_t {
+    const Entry = struct { code: u8, value: cell.wchar_t };
+    const entries = [_]Entry{
+        // VT100 symbols
+        .{ .code = 'l', .value = 0x250c }, // upper left corner
+        .{ .code = 'm', .value = 0x2514 }, // lower left corner
+        .{ .code = 'k', .value = 0x2510 }, // upper right corner
+        .{ .code = 'j', .value = 0x2518 }, // lower right corner
+        .{ .code = 't', .value = 0x251c }, // tee pointing left
+        .{ .code = 'u', .value = 0x2524 }, // tee pointing right
+        .{ .code = 'v', .value = 0x2534 }, // tee pointing up
+        .{ .code = 'w', .value = 0x252c }, // tee pointing down
+        .{ .code = 'q', .value = 0x2500 }, // horizontal line
+        .{ .code = 'x', .value = 0x2502 }, // vertical line
+        .{ .code = 'n', .value = 0x253c }, // large plus or crossover
+        .{ .code = 'o', .value = 0x23ba }, // scan line 1
+        .{ .code = 's', .value = 0x23bd }, // scan line 9
+        .{ .code = '`', .value = 0x25c6 }, // diamond
+        .{ .code = 'a', .value = 0x2592 }, // checker board (stipple)
+        .{ .code = 'f', .value = 0x00b0 }, // degree symbol
+        .{ .code = 'g', .value = 0x00b1 }, // plus/minus
+        .{ .code = '~', .value = 0x00b7 }, // bullet
+        // Teletype 5410v1 symbols
+        .{ .code = ',', .value = 0x2190 }, // arrow pointing left
+        .{ .code = '+', .value = 0x2192 }, // arrow pointing right
+        .{ .code = '.', .value = 0x2193 }, // arrow pointing down
+        .{ .code = '-', .value = 0x2191 }, // arrow pointing up
+        .{ .code = 'h', .value = 0x2592 }, // board of squares
+        .{ .code = 'i', .value = 0x2603 }, // lantern symbol
+        .{ .code = '0', .value = 0x25ae }, // solid square block
+        // these defaults were invented for ncurses
+        .{ .code = 'p', .value = 0x23bb }, // scan line 3
+        .{ .code = 'r', .value = 0x23bc }, // scan line 7
+        .{ .code = 'y', .value = 0x2264 }, // less-than-or-equal-to
+        .{ .code = 'z', .value = 0x2265 }, // greater-than-or-equal-to
+        .{ .code = '{', .value = 0x03c0 }, // greek pi
+        .{ .code = '|', .value = 0x2260 }, // not-equal
+        .{ .code = '}', .value = 0x00a3 }, // pound-sterling symbol
+        // thick-line-drawing
+        .{ .code = 'L', .value = 0x250f }, // upper left corner
+        .{ .code = 'M', .value = 0x2517 }, // lower left corner
+        .{ .code = 'K', .value = 0x2513 }, // upper right corner
+        .{ .code = 'J', .value = 0x251b }, // lower right corner
+        .{ .code = 'T', .value = 0x2523 }, // tee pointing left
+        .{ .code = 'U', .value = 0x252b }, // tee pointing right
+        .{ .code = 'V', .value = 0x253b }, // tee pointing up
+        .{ .code = 'W', .value = 0x2533 }, // tee pointing down
+        .{ .code = 'Q', .value = 0x2501 }, // horizontal line
+        .{ .code = 'X', .value = 0x2503 }, // vertical line
+        .{ .code = 'N', .value = 0x254b }, // large plus or crossover
+        // double-line-drawing
+        .{ .code = 'C', .value = 0x2554 }, // upper left corner
+        .{ .code = 'D', .value = 0x255a }, // lower left corner
+        .{ .code = 'B', .value = 0x2557 }, // upper right corner
+        .{ .code = 'A', .value = 0x255d }, // lower right corner
+        .{ .code = 'G', .value = 0x2563 }, // tee pointing left
+        .{ .code = 'F', .value = 0x2560 }, // tee pointing right
+        .{ .code = 'H', .value = 0x2569 }, // tee pointing up
+        .{ .code = 'I', .value = 0x2566 }, // tee pointing down
+        .{ .code = 'R', .value = 0x2550 }, // horizontal line
+        .{ .code = 'Y', .value = 0x2551 }, // vertical line
+        .{ .code = 'E', .value = 0x256c }, // large plus or crossover
+    };
+
+    var map: [128]cell.cchar_t = @splat(std.mem.zeroes(cell.cchar_t));
+    for (entries) |entry| map[entry.code].chars[0] = entry.value;
+    return map;
+}
+
+/// C `struct tinfo_fkeys` from tic.h: a terminfo string index and its key code.
+const TinfoFkeys = extern struct {
+    offset: c_uint,
+    code: chtype,
+};
+
+/// C `_nc_tinfo_fkeys`: the terminfo keys in capability order, terminated by
+/// a zero entry. src/input/tries.zig keeps the same table for key decoding.
+export const _nc_tinfo_fkeys = initTinfoFkeys();
+
+fn initTinfoFkeys() [tries.terminfo_keys.len + 1]TinfoFkeys {
+    var table: [tries.terminfo_keys.len + 1]TinfoFkeys = undefined;
+    for (tries.terminfo_keys, 0..) |entry, index| {
+        table[index] = .{
+            .offset = @intCast(entry.index),
+            .code = @intCast(entry.keycode),
+        };
+    }
+    table[tries.terminfo_keys.len] = .{ .offset = 0, .code = 0 };
+    return table;
 }
 
 fn windowHandle(win: ?*Window) ?*WINDOW {
@@ -1288,6 +1393,30 @@ test "acs_map carries the ASCII fallback for the line-drawing entries" {
     try testing.expectEqual(@as(chtype, '-'), acs_map['q']);
     try testing.expectEqual(@as(chtype, '|'), acs_map['x']);
     try testing.expectEqual(@as(chtype, 'A'), acs_map['A']);
+}
+
+test "wide ACS map carries the Unicode defaults" {
+    try testing.expectEqual(@as(?*cell.cchar_t, &wacs_map[0]), _nc_wacs);
+    try testing.expectEqual(@as(cell.wchar_t, 0x250c), wacs_map['l'].chars[0]);
+    try testing.expectEqual(@as(cell.wchar_t, 0x2500), wacs_map['q'].chars[0]);
+    try testing.expectEqual(@as(cell.wchar_t, 0x23ba), wacs_map['o'].chars[0]);
+    try testing.expectEqual(@as(cell.wchar_t, 0x256c), wacs_map['E'].chars[0]);
+    try testing.expectEqual(@as(cabi.attr_t, 0), wacs_map['l'].attr);
+    try testing.expectEqual(@as(c_int, 0), wacs_map['l'].ext_color);
+    // Codes the C table does not name stay zero.
+    try testing.expectEqual(@as(cell.wchar_t, 0), wacs_map['c'].chars[0]);
+}
+
+test "tinfo fkeys table mirrors the key list and is zero terminated" {
+    try testing.expectEqual(tries.terminfo_keys.len + 1, _nc_tinfo_fkeys.len);
+    try testing.expectEqual(@as(c_uint, 139), _nc_tinfo_fkeys[0].offset);
+    try testing.expectEqual(
+        @as(chtype, @intCast(tries.terminfo_keys[0].keycode)),
+        _nc_tinfo_fkeys[0].code,
+    );
+    const last = _nc_tinfo_fkeys.len - 1;
+    try testing.expectEqual(@as(c_uint, 0), _nc_tinfo_fkeys[last].offset);
+    try testing.expectEqual(@as(chtype, 0), _nc_tinfo_fkeys[last].code);
 }
 
 test "publishTerm mirrors the entry into the capability variables" {
