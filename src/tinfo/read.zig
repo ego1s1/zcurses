@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const tt = @import("termtype.zig");
+const db = @import("db.zig");
 
 pub const Termtype = tt.Termtype;
 pub const Magic = tt.Magic;
@@ -303,9 +304,25 @@ fn expectCancelledString(actual: String) !void {
     if (std.meta.activeTag(actual) != .cancelled) return error.TestExpectedCancelledString;
 }
 
+/// Resolve a system database entry over the usual roots, or skip when the
+/// runner has no terminfo database for it. Debian and Ubuntu keep entries in
+/// /lib/terminfo and, on newer releases, /usr/share/terminfo; macOS uses the
+/// latter. The caller owns the returned path.
+fn systemEntryPath(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
+    for ([_][]const u8{ "/usr/share/terminfo", "/lib/terminfo" }) |root| {
+        const path = try db.entryPath(allocator, root, name);
+        std.Io.Dir.cwd().access(testing.io, path, .{}) catch {
+            allocator.free(path);
+            continue;
+        };
+        return path;
+    }
+    return error.SkipZigTest;
+}
+
 test "golden parse of system xterm entry" {
-    const path = "/usr/share/terminfo/78/xterm";
-    std.Io.Dir.cwd().access(testing.io, path, .{}) catch return error.SkipZigTest;
+    const path = try systemEntryPath(testing.allocator, "xterm");
+    defer testing.allocator.free(path);
     const bytes = try std.Io.Dir.cwd().readFileAlloc(
         testing.io,
         path,

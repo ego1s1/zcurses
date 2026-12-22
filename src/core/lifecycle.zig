@@ -22,6 +22,7 @@ const screen = @import("screen.zig");
 const window = @import("window.zig");
 const fallback = @import("../gen/fallback.zig");
 const setup = @import("../tinfo/setup.zig");
+const db = @import("../tinfo/db.zig");
 const tt = @import("../tinfo/termtype.zig");
 const cost = @import("../tty/cost.zig");
 const mvcur = @import("../tty/mvcur.zig");
@@ -619,6 +620,19 @@ const unknown_env: setup.Env = .{ .pairs = &.{
     .{ .name = "TERM", .value = "zz-no-such-term" },
 } };
 
+/// True when a root in the usual terminfo search path has `name` in either
+/// leaf layout. Lets tests that assert on the system entry skip cleanly when
+/// the runner has no database, matching the other system-entry tests.
+fn systemEntryExists(allocator: std.mem.Allocator, name: []const u8) !bool {
+    for ([_][]const u8{ "/usr/share/terminfo", "/lib/terminfo" }) |root| {
+        const path = try db.entryPath(allocator, root, name);
+        defer allocator.free(path);
+        std.Io.Dir.cwd().access(testing.io, path, .{}) catch continue;
+        return true;
+    }
+    return false;
+}
+
 /// Standard string indices for the xterm caps these tests resolve. The
 /// integrated build injects the generated table instead.
 const xterm_indices: CapsIndices = .{
@@ -655,6 +669,7 @@ const xterm_indices: CapsIndices = .{
 };
 
 test "setupScreen sizes stdscr from the system xterm entry" {
+    if (!try systemEntryExists(testing.allocator, "xterm")) return error.SkipZigTest;
     const sp = try setupScreen(testing.allocator, testing.io, xterm_env, .{});
     defer delscreen(sp);
 
@@ -815,6 +830,7 @@ test "endwin on a pipe fd does not crash and marks exited" {
 }
 
 test "delscreen frees the terminfo entry and windows with zero leaks" {
+    if (!try systemEntryExists(testing.allocator, "xterm")) return error.SkipZigTest;
     const sp = try setupScreen(testing.allocator, testing.io, xterm_env, .{});
     try testing.expect(sp.terminfo_bytes.len > 0);
     try testing.expect(sp.termtype != null);

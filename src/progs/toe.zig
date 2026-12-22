@@ -275,11 +275,23 @@ test "listEntries walks a fixture tree and skips aliases and junk" {
 
 test "listEntries name set equals system toe for the system database" {
     const allocator = testing.allocator;
-    const entries = try listEntries(allocator, testing.io, .empty, .{});
+    // Pin both sides to one existing root: the search list now includes
+    // /lib/terminfo as well, and plain toe only lists its first database.
+    const dir = for ([_][]const u8{ "/usr/share/terminfo", "/lib/terminfo" }) |candidate| {
+        std.Io.Dir.cwd().access(testing.io, candidate, .{}) catch continue;
+        break candidate;
+    } else return error.SkipZigTest;
+
+    const env: db.Env = .{ .pairs = &.{
+        .{ .name = "TERMINFO", .value = dir },
+    } };
+    const entries = try listEntries(allocator, testing.io, env, .{});
     defer freeEntries(allocator, entries);
 
+    const terminfo_env = try std.fmt.allocPrint(allocator, "TERMINFO={s}", .{dir});
+    defer allocator.free(terminfo_env);
     const run = try std.process.run(allocator, testing.io, .{
-        .argv = &.{ "/usr/bin/env", "TERMINFO=/usr/share/terminfo", "toe" },
+        .argv = &.{ "/usr/bin/env", terminfo_env, "toe" },
         .stdout_limit = .limited(1 << 24),
         .stderr_limit = .limited(1 << 16),
     });

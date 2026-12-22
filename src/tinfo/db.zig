@@ -8,8 +8,9 @@
 //! `_nc_read_entry2` in `ncurses/tinfo/read_entry.c`, and the quick-dump
 //! decoder from `decode_quickdump` there.
 //!
-//! Everything here is I/O free: `searchList` only assembles and deduplicates
-//! the ordered list of places to look, and `setup.zig` performs the reads.
+//! Everything here is I/O free except the leaf existence probe in
+//! `entryPath`: `searchList` only assembles and deduplicates the ordered list
+//! of places to look, and `setup.zig` performs the reads.
 
 const std = @import("std");
 const tt = @import("termtype.zig");
@@ -22,8 +23,10 @@ pub const MAX_ENTRY_SIZE = tt.MAX_ENTRY_SIZE2;
 /// location on this platform.
 pub const default_terminfo: []const u8 = "/usr/share/terminfo";
 
-/// Compiled-in TERMINFO_DIRS, already split into entries.
-pub const default_dirs: []const []const u8 = &.{};
+/// Compiled-in TERMINFO_DIRS, already split into entries. Debian and Ubuntu
+/// keep the base database in /lib/terminfo (historically searched before
+/// /usr/share/terminfo), so include it ahead of the compiled-in TERMINFO.
+pub const default_dirs: []const []const u8 = &.{"/lib/terminfo"};
 
 /// Per-call override of the compiled-in values, used by tests and, later, by
 /// build wiring.
@@ -65,7 +68,8 @@ pub const Env = union(enum) {
 
 /// One place the database search visits.
 pub const Target = union(enum) {
-    /// A terminfo directory; entries live at `<dir>/<hex first byte>/<name>`.
+    /// A terminfo directory; entries live at `<dir>/<leaf>/<name>` where the
+    /// leaf is layout-dependent (see `LeafLayout`).
     dir: []const u8,
     /// A "hex:" or "b64:" encoded compiled entry from an environment value.
     quickdump: []const u8,
@@ -263,21 +267,69 @@ pub fn validateName(name: []const u8) NameError!void {
     }
 }
 
-/// Build the filesystem path for `name` inside `dir` using ncurses' leaf
-/// layout: the two lowercase hexadecimal digits of the first name byte, then
-/// the name. E.g. "xterm" under "/usr/share/terminfo" is
-/// "/usr/share/terminfo/78/xterm".
+/// Leaf layout of a terminfo database directory. ncurses selects one at
+/// build time with `MIXEDCASE_FILENAMES` (`curses.priv.h`): the letter leaf on
+/// filesystems with mixed-case names, the hexadecimal leaf otherwise.
+pub const LeafLayout = enum {
+    /// Two lowercase hexadecimal digits of the first name byte: "78/xterm".
+    /// This is the layout this port writes and the one macOS ships.
+    hex,
+    /// The first name byte as one character: "x/xterm". Debian and Ubuntu
+    /// packages install the database this way.
+    letter,
+};
+
+/// Build the path for `name` inside `dir` using an explicit leaf `layout`.
+pub fn entryPathLayout(
+    allocator: std.mem.Allocator,
+    dir: []const u8,
+    name: []const u8,
+    layout: LeafLayout,
+) ![]u8 {
+    std.debug.assert(name.len > 0);
+    const first = name[0];
+    return switch (layout) {
+        .hex => blk: {
+            const digits = "0123456789abcdef";
+            break :blk std.fmt.allocPrint(allocator, "{s}/{c}{c}/{s}", .{
+                dir, digits[first >> 4], digits[first & 0xf], name,
+            });
+        },
+        .letter => std.fmt.allocPrint(allocator, "{s}/{c}/{s}", .{ dir, first, name }),
+    };
+}
+
+/// Build the filesystem path for `name` inside `dir`, probing the leaf
+/// layouts per directory in the order this port prefers: the hexadecimal
+/// leaf first, then the single-letter leaf. ncurses commits to one layout at
+/// build time, so one binary could not read both a macOS (hex) and a
+/// Debian/Ubuntu (letter) database; probing both keeps the written layout
+/// first while accepting the distro one as a fallback. When neither leaf
+/// exists the hexadecimal path is returned so writers create that layout.
 pub fn entryPath(
     allocator: std.mem.Allocator,
     dir: []const u8,
     name: []const u8,
 ) ![]u8 {
-    std.debug.assert(name.len > 0);
-    const digits = "0123456789abcdef";
-    const first = name[0];
-    return std.fmt.allocPrint(allocator, "{s}/{c}{c}/{s}", .{
-        dir, digits[first >> 4], digits[first & 0xf], name,
-    });
+    // Callers such as setup and tic have no Io to pass through, and a plain
+    // access syscall needs nothing but the calling thread, so the global
+    // single-threaded instance is enough here.
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const hex = try entryPathLayout(allocator, dir, name, .hex);
+    if (pathExists(io, hex)) return hex;
+
+    const letter = try entryPathLayout(allocator, dir, name, .letter);
+    if (pathExists(io, letter)) {
+        allocator.free(hex);
+        return letter;
+    }
+    allocator.free(letter);
+    return hex;
+}
+
+fn pathExists(io: std.Io, path: []const u8) bool {
+    std.Io.Dir.cwd().access(io, path, .{}) catch return false;
+    return true;
 }
 
 /// Port of `decode_quickdump` from read_entry.c: decode a "hex:" or "b64:"
@@ -393,15 +445,16 @@ test "search order is TERMINFO, HOME, TERMINFO_DIRS, compiled dirs, compiled TER
         "/home/user/.terminfo",
         "/env/dirs-a",
         "/env/dirs-b",
+        "/lib/terminfo",
         default_terminfo,
     });
 }
 
-test "unset variables leave only the compiled default" {
+test "unset variables leave only the compiled defaults" {
     var list = try searchList(testing.allocator, .empty);
     defer list.deinit();
 
-    try expectList(&list, &.{default_terminfo});
+    try expectList(&list, &.{ "/lib/terminfo", default_terminfo });
 }
 
 test "an empty TERMINFO_DIRS element means the compiled TERMINFO" {
@@ -412,7 +465,7 @@ test "an empty TERMINFO_DIRS element means the compiled TERMINFO" {
     defer list.deinit();
 
     // The trailing empty element duplicates the first compiled default.
-    try expectList(&list, &.{ default_terminfo, "/one" });
+    try expectList(&list, &.{ default_terminfo, "/one", "/lib/terminfo" });
 }
 
 test "duplicate directories keep the first occurrence" {
@@ -423,7 +476,7 @@ test "duplicate directories keep the first occurrence" {
     var list = try searchList(testing.allocator, env);
     defer list.deinit();
 
-    try expectList(&list, &.{ "/same", "/other", default_terminfo });
+    try expectList(&list, &.{ "/same", "/other", "/lib/terminfo", default_terminfo });
 }
 
 test "TERMINFO_DIRS values are trimmed of formatting characters" {
@@ -433,7 +486,7 @@ test "TERMINFO_DIRS values are trimmed of formatting characters" {
     var list = try searchList(testing.allocator, env);
     defer list.deinit();
 
-    try expectList(&list, &.{ "/one", "/two", default_terminfo });
+    try expectList(&list, &.{ "/one", "/two", "/lib/terminfo", default_terminfo });
 }
 
 test "quick-dump values keep the colon after their prefix" {
@@ -443,11 +496,12 @@ test "quick-dump values keep the colon after their prefix" {
     var list = try searchList(testing.allocator, env);
     defer list.deinit();
 
-    try testing.expectEqual(@as(usize, 4), list.items.len);
+    try testing.expectEqual(@as(usize, 5), list.items.len);
     try testing.expectEqualStrings("hex:1a01", list.items[0].quickdump);
     try testing.expectEqualStrings("/plain", list.items[1].dir);
     try testing.expectEqualStrings("b64:AAA=", list.items[2].quickdump);
-    try testing.expectEqualStrings(default_terminfo, list.items[3].dir);
+    try testing.expectEqualStrings("/lib/terminfo", list.items[3].dir);
+    try testing.expectEqualStrings(default_terminfo, list.items[4].dir);
 }
 
 test "entry names are validated like _nc_read_entry2" {
@@ -470,18 +524,71 @@ test "entry names are validated like _nc_read_entry2" {
     try validateName(&at_limit);
 }
 
-test "entry paths use the hexadecimal first-letter leaf" {
-    const xterm = try entryPath(testing.allocator, "/usr/share/terminfo", "xterm");
-    defer testing.allocator.free(xterm);
-    try testing.expectEqualStrings("/usr/share/terminfo/78/xterm", xterm);
+test "entry paths prefer the hexadecimal leaf and fall back to the letter leaf" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
 
-    const ansi = try entryPath(testing.allocator, "/db", "ansi");
+    // Both layouts for the same name: the hexadecimal leaf wins.
+    try tmp.dir.createDirPath(io, "both/78");
+    try tmp.dir.createDirPath(io, "both/x");
+    try tmp.dir.writeFile(io, .{ .sub_path = "both/78/xterm", .data = "hex" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "both/x/xterm", .data = "letter" });
+    // Only the letter layout, as Debian and Ubuntu install it.
+    try tmp.dir.createDirPath(io, "letter/x");
+    try tmp.dir.writeFile(io, .{ .sub_path = "letter/x/xterm", .data = "letter" });
+    // Only the hexadecimal layout, as macOS installs it.
+    try tmp.dir.createDirPath(io, "hex/78");
+    try tmp.dir.writeFile(io, .{ .sub_path = "hex/78/xterm", .data = "hex" });
+    // Neither layout: writers get the hexadecimal path.
+    try tmp.dir.createDirPath(io, "empty");
+    // Layouts are probed per name, not per directory.
+    try tmp.dir.createDirPath(io, "mixed/61");
+    try tmp.dir.createDirPath(io, "mixed/x");
+    try tmp.dir.writeFile(io, .{ .sub_path = "mixed/61/ansi", .data = "hex" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "mixed/x/ansi", .data = "letter" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "mixed/x/xterm", .data = "letter" });
+
+    const base = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer testing.allocator.free(base);
+
+    const Case = struct { sub: []const u8, name: []const u8, want: []const u8 };
+    const cases = [_]Case{
+        .{ .sub = "both", .name = "xterm", .want = "78/xterm" },
+        .{ .sub = "letter", .name = "xterm", .want = "x/xterm" },
+        .{ .sub = "hex", .name = "xterm", .want = "78/xterm" },
+        .{ .sub = "empty", .name = "xterm", .want = "78/xterm" },
+        .{ .sub = "mixed", .name = "ansi", .want = "61/ansi" },
+        .{ .sub = "mixed", .name = "xterm", .want = "x/xterm" },
+    };
+    for (cases) |case| {
+        const dir = try std.fmt.allocPrint(testing.allocator, "{s}/{s}", .{ base, case.sub });
+        defer testing.allocator.free(dir);
+        const want = try std.fmt.allocPrint(testing.allocator, "{s}/{s}", .{ dir, case.want });
+        defer testing.allocator.free(want);
+
+        const path = try entryPath(testing.allocator, dir, case.name);
+        defer testing.allocator.free(path);
+        try testing.expectEqualStrings(want, path);
+    }
+}
+
+test "explicit leaf layouts build both path shapes" {
+    const hex = try entryPathLayout(testing.allocator, "/db", "xterm", .hex);
+    defer testing.allocator.free(hex);
+    try testing.expectEqualStrings("/db/78/xterm", hex);
+
+    const letter = try entryPathLayout(testing.allocator, "/db", "xterm", .letter);
+    defer testing.allocator.free(letter);
+    try testing.expectEqualStrings("/db/x/xterm", letter);
+
+    const ansi = try entryPathLayout(testing.allocator, "/db", "ansi", .hex);
     defer testing.allocator.free(ansi);
     try testing.expectEqualStrings("/db/61/ansi", ansi);
 
-    const linux = try entryPath(testing.allocator, "/db", "linux");
+    const linux = try entryPathLayout(testing.allocator, "/db", "linux", .letter);
     defer testing.allocator.free(linux);
-    try testing.expectEqualStrings("/db/6c/linux", linux);
+    try testing.expectEqualStrings("/db/l/linux", linux);
 }
 
 test "quick-dump hex decoding" {

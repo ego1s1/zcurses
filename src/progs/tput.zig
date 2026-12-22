@@ -10,6 +10,7 @@
 const std = @import("std");
 const tt = @import("../tinfo/termtype.zig");
 const setup = @import("../tinfo/setup.zig");
+const db = @import("../tinfo/db.zig");
 const tparm = @import("../tinfo/tparm.zig");
 const tputs = @import("../tinfo/tputs.zig");
 const helpers = @import("helpers.zig");
@@ -419,6 +420,30 @@ const testing = std.testing;
 
 const terminfo_dir = "/usr/share/terminfo";
 
+/// Usual system database roots: macOS and newer Debian/Ubuntu use
+/// /usr/share/terminfo, older Debian/Ubuntu packages /lib/terminfo.
+const terminfo_roots = [_][]const u8{ "/usr/share/terminfo", "/lib/terminfo" };
+
+/// First root that holds `term` in either leaf layout, so the spawned system
+/// tput reads the same entry as the library.
+fn systemTerminfoRoot(allocator: std.mem.Allocator, term: []const u8) ![]const u8 {
+    for (terminfo_roots) |root| {
+        const path = try db.entryPath(allocator, root, term);
+        defer allocator.free(path);
+        std.Io.Dir.cwd().access(testing.io, path, .{}) catch continue;
+        return root;
+    }
+    return error.SkipZigTest;
+}
+
+/// ncurses 6.1 and later append the E3 scrollback clear to `tput clear`;
+/// older releases (macOS) do not. E3 is a separate capability, so compare
+/// the clear-screen sequence without it.
+fn stripE3(bytes: []const u8) []const u8 {
+    const e3 = "\x1b[3J";
+    return if (std.mem.endsWith(u8, bytes, e3)) bytes[0 .. bytes.len - e3.len] else bytes;
+}
+
 const xterm_env: setup.Env = .{ .pairs = &.{
     .{ .name = "TERM", .value = "xterm-256color" },
     .{ .name = "TERMINFO", .value = terminfo_dir },
@@ -456,7 +481,8 @@ fn runSystem(
 ) !std.process.RunResult {
     const term_env = try std.fmt.allocPrint(allocator, "TERM={s}", .{term});
     defer allocator.free(term_env);
-    const terminfo_env = try std.fmt.allocPrint(allocator, "TERMINFO={s}", .{terminfo_dir});
+    const root = try systemTerminfoRoot(allocator, term);
+    const terminfo_env = try std.fmt.allocPrint(allocator, "TERMINFO={s}", .{root});
     defer allocator.free(terminfo_env);
 
     var full: std.ArrayList([]const u8) = .empty;
@@ -502,7 +528,7 @@ test "capability table matches system tput for xterm-256color and screen" {
             defer testing.allocator.free(system.stdout);
             defer testing.allocator.free(system.stderr);
             try testing.expectEqual(exitCode(system.term), result.code);
-            try testing.expectEqualStrings(system.stdout, out.written());
+            try testing.expectEqualStrings(stripE3(system.stdout), stripE3(out.written()));
         }
     }
 }
