@@ -559,6 +559,16 @@ fn wnoutrefreshWindow(win: *Window, sp: *Screen) c_int {
     return OK;
 }
 
+/// C recur_wrefresh (ncurses/base/lib_getch.c): before waiting for input,
+/// flush a window that has a changed row or has moved. Pads are never
+/// refreshed here. Shared with the wgetch pre-read refresh in cabi/input.zig;
+/// it only writes output, so it can never recurse into a read.
+pub fn refreshBeforeInput(win: *Window) void {
+    if (win.flags & window.ISPAD != 0) return;
+    if (!win.isTouched() and (win.flags & window.HASMOVED) == 0) return;
+    _ = wrefresh(windowHandle(win));
+}
+
 export fn wnoutrefresh(handle: ?*WINDOW) callconv(.c) c_int {
     const win = windowFrom(handle) orelse return ERR;
     const sp = lifecycle.currentScreen() orelse return ERR;
