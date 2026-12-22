@@ -13,3 +13,4 @@ cabi/wideins.zig
 cabi/termstate.zig
 cabi/slk.zig
 cabi/extcolor.zig
+cabi/misc2.zig
