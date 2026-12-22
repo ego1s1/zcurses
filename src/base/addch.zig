@@ -377,7 +377,8 @@ pub fn waddchNosyncWidth(
 
 fn addTab(win: *window.Window, ch: cell.NCURSES_CH_T) AddError!void {
     const cur: usize = @intCast(win.curx);
-    const target = cur + (tabsize - (cur % tabsize));
+    const tab: usize = if (win.tabsize == 0) tabsize else win.tabsize;
+    const target = cur + (tab - (cur % tab));
 
     // C condition with scroll disabled:
     // (!win->_scroll && (y == win->_regbottom)) || (x <= win->_maxx).

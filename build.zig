@@ -190,6 +190,47 @@ pub fn build(b: *std.Build) void {
     }
     b.installArtifact(menu_dynamic_lib);
 
+    // The form C API is its own library too, as in ncurses: libformw over the
+    // merged form implementation, linked against libncursesw for the WINDOW
+    // layer it posts into. Form symbols are never part of libncursesw.
+    const form_mod = b.createModule(.{
+        .root_source_file = b.path("src/cabi/form.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "zcurses", .module = mod },
+        },
+    });
+    form_mod.addOptions("build_options", build_options);
+    form_mod.addAnonymousImport("caps_table", .{
+        .root_source_file = caps_zig,
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const form_static_lib = b.addLibrary(.{
+        .name = "formw",
+        .linkage = .static,
+        .root_module = form_mod,
+        .version = version,
+    });
+    b.installArtifact(form_static_lib);
+
+    const form_dynamic_lib = b.addLibrary(.{
+        .name = "formw",
+        .linkage = .dynamic,
+        .root_module = form_mod,
+        .version = version,
+    });
+    // Resolve the WINDOW layer at run time from the ncursesw library this one
+    // extends, never by copying it in.
+    form_dynamic_lib.root_module.linkLibrary(dynamic_lib);
+    if (target.result.os.tag == .macos) {
+        form_dynamic_lib.install_name = "@rpath/libformw.6.dylib";
+    }
+    b.installArtifact(form_dynamic_lib);
+
     // Public headers: term.h is generated above, the rest are vendored from
     // the C ncurses 6.4 build so applications compile against the same API.
     for ([_][]const u8{ "curses.h", "ncurses_dll.h", "unctrl.h", "panel.h", "menu.h", "form.h", "eti.h" }) |header| {
@@ -348,6 +389,21 @@ pub fn build(b: *std.Build) void {
     menu_diff_quiet.addArg("--list");
     menu_diff_quiet.addArg("none");
 
+    // Form library gate: its own baseline, and no stub table because form
+    // symbols are implemented in libformw, not in the ncursesw shim.
+    const form_diff = addSymbolDiff(b, form_dynamic_lib);
+    form_diff.addArg("--baseline");
+    form_diff.addFileArg(b.path("tools/baseline/libformw6-homebrew-macos-arm64.txt"));
+    form_diff.addArg("--no-stubs");
+    diff_step.dependOn(&form_diff.step);
+
+    const form_diff_quiet = addSymbolDiff(b, form_dynamic_lib);
+    form_diff_quiet.addArg("--baseline");
+    form_diff_quiet.addFileArg(b.path("tools/baseline/libformw6-homebrew-macos-arm64.txt"));
+    form_diff_quiet.addArg("--no-stubs");
+    form_diff_quiet.addArg("--list");
+    form_diff_quiet.addArg("none");
+
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
@@ -357,6 +413,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&diff_quiet.step);
     test_step.dependOn(&panel_diff_quiet.step);
     test_step.dependOn(&menu_diff_quiet.step);
+    test_step.dependOn(&form_diff_quiet.step);
 }
 
 fn addSymbolDiff(b: *std.Build, lib: *std.Build.Step.Compile) *std.Build.Step.Run {
