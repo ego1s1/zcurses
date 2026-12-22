@@ -292,19 +292,36 @@ pub fn writeEntry(entry: *const Termtype, out: []u8) WriteError![]const u8 {
 
 const testing = std.testing;
 const reader = @import("read.zig");
+const db = @import("db.zig");
+
+/// Resolve a system database entry over the usual roots, or skip when the
+/// runner has no terminfo database for it. The caller owns the returned path.
+fn systemEntryPath(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
+    for ([_][]const u8{ "/usr/share/terminfo", "/lib/terminfo" }) |root| {
+        const path = try db.entryPath(allocator, root, name);
+        std.Io.Dir.cwd().access(testing.io, path, .{}) catch {
+            allocator.free(path);
+            continue;
+        };
+        return path;
+    }
+    return error.SkipZigTest;
+}
 
 test "system entries rewrite byte-identically" {
-    const paths = [_][]const u8{
-        "/usr/share/terminfo/78/xterm",
-        "/usr/share/terminfo/78/xterm-256color",
-        "/usr/share/terminfo/76/vt100",
-        "/usr/share/terminfo/73/screen",
-        "/usr/share/terminfo/6c/linux",
-        "/usr/share/terminfo/74/tmux-256color",
+    const names = [_][]const u8{
+        "xterm",
+        "xterm-256color",
+        "vt100",
+        "screen",
+        "linux",
+        "tmux-256color",
     };
     var buf: [tt.MAX_ENTRY_SIZE2]u8 = undefined;
 
-    for (paths) |path| {
+    for (names) |name| {
+        const path = systemEntryPath(testing.allocator, name) catch return error.SkipZigTest;
+        defer testing.allocator.free(path);
         const bytes = std.Io.Dir.cwd().readFileAlloc(
             testing.io,
             path,

@@ -9,6 +9,7 @@
 const std = @import("std");
 const tt = @import("../tinfo/termtype.zig");
 const setup = @import("../tinfo/setup.zig");
+const db = @import("../tinfo/db.zig");
 const tputs = @import("../tinfo/tputs.zig");
 
 /// clear_screen, from the generated term.h table.
@@ -224,16 +225,33 @@ test "clear -x output equals tput clear for xterm-256color and screen" {
             .legacy = true,
         }, &out.writer);
 
+        // Prefer a root that actually holds the entry; Debian and Ubuntu
+        // install the base database in /lib/terminfo.
+        const dir = for ([_][]const u8{ "/usr/share/terminfo", "/lib/terminfo" }) |candidate| {
+            const path = try db.entryPath(arena, candidate, name);
+            std.Io.Dir.cwd().access(testing.io, path, .{}) catch continue;
+            break candidate;
+        } else return error.SkipZigTest;
+
         const term_env = try std.fmt.allocPrint(arena, "TERM={s}", .{name});
+        const terminfo_env = try std.fmt.allocPrint(arena, "TERMINFO={s}", .{dir});
         const run = try std.process.run(allocator, testing.io, .{
-            .argv = &.{ "/usr/bin/env", "TERMINFO=/usr/share/terminfo", term_env, "tput", "clear" },
+            .argv = &.{ "/usr/bin/env", terminfo_env, term_env, "tput", "clear" },
             .stdout_limit = .limited(1 << 16),
             .stderr_limit = .limited(1 << 16),
         });
         defer allocator.free(run.stdout);
         defer allocator.free(run.stderr);
         try testing.expect(run.term.success());
-        try testing.expectEqualStrings(run.stdout, out.written());
+        // ncurses 6.1 and later append the E3 scrollback clear to
+        // `tput clear`; older releases do not. E3 is a separate
+        // capability, so compare the clear-screen sequence without it.
+        const e3 = "\x1b[3J";
+        const system_out = if (std.mem.endsWith(u8, run.stdout, e3))
+            run.stdout[0 .. run.stdout.len - e3.len]
+        else
+            run.stdout;
+        try testing.expectEqualStrings(system_out, out.written());
     }
 }
 

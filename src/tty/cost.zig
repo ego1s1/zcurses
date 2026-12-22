@@ -14,6 +14,7 @@ const std = @import("std");
 const tt = @import("../tinfo/termtype.zig");
 const tparm = @import("../tinfo/tparm.zig");
 const setup_term = @import("../tinfo/setup.zig");
+const db = @import("../tinfo/db.zig");
 
 /// Cost of a capability the terminal does not have (C's `INFINITY`).
 pub const infinite: u32 = std.math.maxInt(u32);
@@ -239,11 +240,27 @@ fn systemCaps(arena: std.mem.Allocator, name: []const u8) !CapsView {
     return CapsView.fromTermtype(&term, system_indices);
 }
 
+/// True when a root in the usual terminfo search path has `name` in either
+/// leaf layout. Lets the comparison test skip cleanly on runners without a
+/// system database instead of aborting in the fallback entry.
+fn systemEntryExists(allocator: std.mem.Allocator, name: []const u8) !bool {
+    for ([_][]const u8{ "/usr/share/terminfo", "/lib/terminfo" }) |root| {
+        const path = try db.entryPath(allocator, root, name);
+        defer allocator.free(path);
+        std.Io.Dir.cwd().access(testing.io, path, .{}) catch continue;
+        return true;
+    }
+    return false;
+}
+
 test "xterm-256color costs match the system terminfo entry" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
+    const arena = arena_state.allocator();
 
-    const caps = try systemCaps(arena_state.allocator(), "xterm-256color");
+    if (!try systemEntryExists(arena, "xterm-256color")) return error.SkipZigTest;
+
+    const caps = try systemCaps(arena, "xterm-256color");
 
     // Pin the strings so the expected integers document the real entry.
     // \x1b[%i%p1%d;%p2%dH with (23, 23) is "\x1b[24;24H": eight bytes.
