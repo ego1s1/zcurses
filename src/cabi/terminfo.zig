@@ -812,7 +812,15 @@ export fn key_defined(sequence: ?[*:0]const u8) callconv(.c) c_int {
     return trie.defined(text);
 }
 
+/// C's keybound allocates its result with malloc and the caller frees it;
+/// the c allocator is libc malloc, so duplicate the internal sequence.
+fn copyKeySequence(sequence: []const u8) ?[*:0]u8 {
+    const copy = dupeZ(allocator, sequence) catch return null;
+    return copy.ptr;
+}
+
 export fn keybound(keycode: c_int, count: c_int) callconv(.c) ?[*:0]u8 {
+    if (keycode < 0) return null;
     if (!bindKeys()) return null;
     if (count < 0) {
         var index = key_mappings.items.len;
@@ -822,14 +830,14 @@ export fn keybound(keycode: c_int, count: c_int) callconv(.c) ?[*:0]u8 {
             const mapping = key_mappings.items[index];
             if (mapping.keycode != keycode) continue;
             remaining += 1;
-            if (remaining == 0) return mapping.sequence.ptr;
+            if (remaining == 0) return copyKeySequence(mapping.sequence);
         }
         return null;
     }
     var remaining = count;
     for (key_mappings.items) |mapping| {
         if (mapping.keycode != keycode) continue;
-        if (remaining == 0) return mapping.sequence.ptr;
+        if (remaining == 0) return copyKeySequence(mapping.sequence);
         remaining -= 1;
     }
     return null;
@@ -962,36 +970,43 @@ fn keyCodeName(code: c_int) ?[*:0]const u8 {
 
 var keyname_buffer: [32]u8 = undefined;
 
+/// C's safe_keyname: -1 is the literal "-1", the generated key table names
+/// key codes, and 0..255 use the byte representation. C additionally searches
+/// the terminal's extended strings for a bound code; this build has no
+/// extended key codes, so every other code, including KEY_MAX and above, is
+/// NULL.
 export fn keyname(code: c_int) callconv(.c) ?[*:0]const u8 {
-    if (code < 0) return "UNKNOWN KEY";
+    if (code == -1) return "-1";
     if (code >= tries.KEY_F0 and code <= tries.KEY_F0 + 63) {
         const text = std.fmt.bufPrint(&keyname_buffer, "KEY_F({d})", .{code - tries.KEY_F0}) catch
-            return "UNKNOWN KEY";
+            return null;
         keyname_buffer[text.len] = 0;
         return keyname_buffer[0..text.len :0].ptr;
     }
-    if (code >= tries.KEY_MIN and code <= tries.KEY_MAX) {
-        return keyCodeName(code) orelse "UNKNOWN KEY";
-    }
+    if (keyCodeName(code)) |name| return name;
+    if (code < 0 or code > 255) return null;
 
-    // Byte codes use C's unctrl representation.
-    const byte: u8 = @truncate(@as(u32, @bitCast(code)));
+    // Byte codes use C's unctrl-like representation with the meta prefix
+    // (safe_keyname with _use_meta, the usual CS8/!ISTRIP terminal).
+    const byte: u8 = @intCast(code);
     var index: usize = 0;
-    if (byte >= 0x80) {
-        keyname_buffer[index] = '~';
-        index += 1;
+    var value = byte;
+    if (value >= 0x80) {
+        keyname_buffer[index] = 'M';
+        keyname_buffer[index + 1] = '-';
+        index += 2;
+        value -= 0x80;
     }
-    const low = byte & 0x7f;
-    if (low == 0x7f) {
+    if (value == 0x7f) {
         keyname_buffer[index] = '^';
         keyname_buffer[index + 1] = '?';
         index += 2;
-    } else if (low < 0x20) {
+    } else if (value < 0x20) {
         keyname_buffer[index] = '^';
-        keyname_buffer[index + 1] = low + '@';
+        keyname_buffer[index + 1] = value + '@';
         index += 2;
     } else {
-        keyname_buffer[index] = low;
+        keyname_buffer[index] = value;
         index += 1;
     }
     keyname_buffer[index] = 0;
@@ -1227,10 +1242,22 @@ test "keyname covers byte codes and key codes" {
     try testing.expectEqualStrings("a", std.mem.span(keyname('a').?));
     try testing.expectEqualStrings("^A", std.mem.span(keyname(1).?));
     try testing.expectEqualStrings("^?", std.mem.span(keyname(0x7f).?));
+    // Bytes above 127 take C's meta prefix when _use_meta is set.
+    try testing.expectEqualStrings("M-^@", std.mem.span(keyname(0x80).?));
+    try testing.expectEqualStrings("M- ", std.mem.span(keyname(0xa0).?));
     try testing.expectEqualStrings("KEY_UP", std.mem.span(keyname(tries.KEY_UP).?));
     try testing.expectEqualStrings("KEY_F(1)", std.mem.span(keyname(tries.KEY_F(1)).?));
     try testing.expectEqualStrings("KEY_MOUSE", std.mem.span(keyname(tries.KEY_MOUSE).?));
     try testing.expectEqualStrings("KEY_UP", std.mem.span(key_name(tries.KEY_UP).?));
+    // C's safe_keyname returns "-1" for -1 and NULL for every other code it
+    // has no name for: below zero, at KEY_MAX and above, and unnamed codes
+    // between 256 and KEY_MAX.
+    try testing.expectEqualStrings("-1", std.mem.span(keyname(-1).?));
+    try testing.expectEqual(@as(?[*:0]const u8, null), keyname(-2));
+    try testing.expectEqual(@as(?[*:0]const u8, null), keyname(256));
+    try testing.expectEqual(@as(?[*:0]const u8, null), keyname(tries.KEY_MAX));
+    try testing.expectEqual(@as(?[*:0]const u8, null), keyname(tries.KEY_MAX + 1));
+    try testing.expectEqual(@as(?[*:0]const u8, null), keyname(2000));
 }
 
 test "escdelay round trips and rejects negatives" {
@@ -1286,6 +1313,12 @@ test "key definition family shares one trie" {
 
     const bound = keybound(tries.KEY_F(1), 0).?;
     try testing.expectEqualStrings("\x1b[Z", std.mem.span(bound));
+    // keybound returns a malloc'd copy, so libc free accepts it; the internal
+    // mapping stays owned by the module.
+    std.c.free(@ptrCast(bound));
+    const again = keybound(tries.KEY_F(1), 0).?;
+    try testing.expectEqualStrings("\x1b[Z", std.mem.span(again));
+    std.c.free(@ptrCast(again));
 
     // keyok reports the previous state.
     try testing.expectEqual(@as(c_int, cabi.TRUE), keyok(tries.KEY_F(1), false));
