@@ -313,6 +313,19 @@ fn vaList(ap: *anyopaque) *std.builtin.VaList {
     return @ptrCast(@alignCast(ap));
 }
 
+/// Read one C vararg of type T from `ap`. On x86_64 System V the va_list
+/// register-save layout is only defined for C-ABI frames, and Zig rejects
+/// @cVaArg inside functions using the auto calling convention, so the read
+/// happens in a nested C-convention function; the value and the caller's
+/// va_list position are the same as a direct read.
+fn vaArg(comptime T: type, ap: *anyopaque) T {
+    return struct {
+        fn read(list: *anyopaque) callconv(.c) T {
+            return @cVaArg(vaList(list), T);
+        }
+    }.read(ap);
+}
+
 /// Copy a NUL-terminated C keyword list into an arena.
 fn arenaKeywords(arena: std.mem.Allocator, keywords: ?[*]?[*:0]const u8) ![]const []const u8 {
     const list = keywords orelse return &.{};
@@ -330,25 +343,24 @@ fn arenaKeywords(arena: std.mem.Allocator, keywords: ?[*]?[*:0]const u8) ![]cons
 /// Read the C varargs of a built-in type into its merged descriptor. The
 /// argument copies go to `arena` so a linked type can hold several.
 fn builtinScalar(kind: TypeKind, ap: *anyopaque, arena: std.mem.Allocator) !fields.Scalar {
-    const list = vaList(ap);
     return switch (kind) {
-        .alpha => .{ .alpha = .{ .width = @cVaArg(list, c_int) } },
-        .alnum => .{ .alnum = .{ .width = @cVaArg(list, c_int) } },
+        .alpha => .{ .alpha = .{ .width = vaArg(c_int, ap) } },
+        .alnum => .{ .alnum = .{ .width = vaArg(c_int, ap) } },
         .integer => .{ .integer = .{
-            .precision = @cVaArg(list, c_int),
-            .low = @cVaArg(list, c_long),
-            .high = @cVaArg(list, c_long),
+            .precision = vaArg(c_int, ap),
+            .low = vaArg(c_long, ap),
+            .high = vaArg(c_long, ap),
         } },
         .numeric => .{ .numeric = .{
-            .precision = @cVaArg(list, c_int),
-            .low = @cVaArg(list, f64),
-            .high = @cVaArg(list, f64),
+            .precision = vaArg(c_int, ap),
+            .low = vaArg(f64, ap),
+            .high = vaArg(f64, ap),
         } },
         .ipv4 => .{ .ipv4 = .{} },
         .enum_type => blk: {
-            const keywords = @cVaArg(list, ?[*]?[*:0]const u8);
-            const case_sensitive = @cVaArg(list, c_int);
-            _ = @cVaArg(list, c_int); // unique only disambiguates partial matches
+            const keywords = vaArg(?[*]?[*:0]const u8, ap);
+            const case_sensitive = vaArg(c_int, ap);
+            _ = vaArg(c_int, ap); // unique only disambiguates partial matches
             const choices = try arenaKeywords(arena, keywords);
             break :blk .{ .@"enum" = .{
                 .choices = choices,
@@ -356,7 +368,7 @@ fn builtinScalar(kind: TypeKind, ap: *anyopaque, arena: std.mem.Allocator) !fiel
             } };
         },
         .regexp => blk: {
-            const pattern = @cVaArg(list, ?[*:0]const u8);
+            const pattern = vaArg(?[*:0]const u8, ap);
             const text = if (pattern) |p| std.mem.span(p) else "";
             _ = zcurses.form_types.regexp.Regexp.init(text) catch return error.BadArgument;
             const copy = try arena.dupe(u8, text);
