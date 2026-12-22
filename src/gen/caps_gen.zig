@@ -146,6 +146,16 @@ fn kindLiteral(kind: Kind) []const u8 {
     };
 }
 
+/// C type of a capability variable, matching the TERMTYPE array element:
+/// NCURSES_SBOOL for Booleans, short for Numbers, char * for Strings.
+fn capDeclType(kind: Kind) []const u8 {
+    return switch (kind) {
+        .bool => "NCURSES_SBOOL",
+        .number => "short",
+        .string => "char *",
+    };
+}
+
 pub fn emitTermH(writer: *std.Io.Writer, table: Table) !void {
     try writer.writeAll(
         \\/****************************************************************************
@@ -181,6 +191,40 @@ pub fn emitTermH(writer: *std.Io.Writer, table: Table) !void {
         \\
         \\#ifdef __cplusplus
         \\extern "C" {
+        \\#endif
+        \\
+    );
+
+    try writer.writeAll(
+        \\/* POSIX termios, as upstream term.h includes it when HAVE_TERMIOS_H:
+        \\ * struct termios and tcgetattr() must be visible to programs that
+        \\ * include only term.h.
+        \\ */
+        \\#if defined(__has_include)
+        \\#if __has_include(<termios.h>)
+        \\#include <termios.h>
+        \\#ifndef TTY
+        \\#define TTY struct termios
+        \\#endif
+        \\#endif
+        \\#else
+        \\#include <termios.h>
+        \\#ifndef TTY
+        \\#define TTY struct termios
+        \\#endif
+        \\#endif
+        \\
+        \\#ifdef TTY
+        \\#ifndef GET_TTY
+        \\#define GET_TTY(fd, buf) tcgetattr(fd, buf)
+        \\#endif
+        \\#ifndef SET_TTY
+        \\#define SET_TTY(fd, buf) tcsetattr(fd, TCSADRAIN, buf)
+        \\#endif
+        \\#endif /* TTY */
+        \\
+        \\#ifndef GCC_NORETURN
+        \\#define GCC_NORETURN /* nothing */
         \\#endif
         \\
         \\#define NAMESIZE 256
@@ -264,20 +308,65 @@ pub fn emitTermH(writer: *std.Io.Writer, table: Table) !void {
         \\
         \\extern NCURSES_EXPORT_VAR(TERMINAL *) cur_term;
         \\
+    );
+
+    // One variable per capability, typed like the matching TERMTYPE array
+    // element. The definitions land in the library separately; this header
+    // only declares them. __INTERNAL_CAPS_VISIBLE keeps the CUR macros.
+    try writer.writeAll("#ifndef __INTERNAL_CAPS_VISIBLE\n");
+    for (table.caps) |cap| {
+        try writer.print("extern NCURSES_EXPORT_VAR({s}) {s};\n", .{ capDeclType(cap.kind), cap.name });
+    }
+    try writer.writeAll("#endif /* !__INTERNAL_CAPS_VISIBLE */\n");
+
+    try writer.writeAll(
+        \\
         \\extern NCURSES_EXPORT_VAR(NCURSES_CONST char * const ) boolnames[];
         \\extern NCURSES_EXPORT_VAR(NCURSES_CONST char * const ) boolcodes[];
+        \\extern NCURSES_EXPORT_VAR(NCURSES_CONST char * const ) boolfnames[];
         \\extern NCURSES_EXPORT_VAR(NCURSES_CONST char * const ) numnames[];
         \\extern NCURSES_EXPORT_VAR(NCURSES_CONST char * const ) numcodes[];
+        \\extern NCURSES_EXPORT_VAR(NCURSES_CONST char * const ) numfnames[];
         \\extern NCURSES_EXPORT_VAR(NCURSES_CONST char * const ) strnames[];
         \\extern NCURSES_EXPORT_VAR(NCURSES_CONST char * const ) strcodes[];
+        \\extern NCURSES_EXPORT_VAR(NCURSES_CONST char * const ) strfnames[];
         \\
         \\extern NCURSES_EXPORT(TERMINAL *) set_curterm(TERMINAL *);
         \\extern NCURSES_EXPORT(int) del_curterm(TERMINAL *);
+        \\extern NCURSES_EXPORT(int) restartterm(NCURSES_CONST char *, int, int *);
         \\extern NCURSES_EXPORT(int) setupterm(const char *, int, int *);
+        \\
+        \\#if !defined(__NCURSES_H)
         \\extern NCURSES_EXPORT(char *) tigetstr(const char *);
+        \\extern NCURSES_EXPORT_VAR(char) ttytype[];
         \\extern NCURSES_EXPORT(int) tigetflag(const char *);
         \\extern NCURSES_EXPORT(int) tigetnum(const char *);
         \\extern NCURSES_EXPORT(int) putp(const char *);
+        \\extern NCURSES_EXPORT(char *) tparm(const char *, ...);
+        \\extern NCURSES_EXPORT(char *) tiparm(const char *, ...);
+        \\extern NCURSES_EXPORT(char *) termname(void);
+        \\extern NCURSES_EXPORT(char *) longname(void);
+        \\extern NCURSES_EXPORT(int) baudrate(void);
+        \\extern NCURSES_EXPORT(char) erasechar(void);
+        \\extern NCURSES_EXPORT(char) killchar(void);
+        \\#endif /* !__NCURSES_H */
+        \\
+        \\#if !defined(NCURSES_TERMCAP_H_incl)
+        \\extern NCURSES_EXPORT(char *) tgetstr(const char *, char **);
+        \\extern NCURSES_EXPORT(char *) tgoto(const char *, int, int);
+        \\extern NCURSES_EXPORT(int) tgetent(char *, const char *);
+        \\extern NCURSES_EXPORT(int) tgetflag(const char *);
+        \\extern NCURSES_EXPORT(int) tgetnum(const char *);
+        \\extern NCURSES_EXPORT(int) tputs(const char *, int, int (*)(int));
+        \\#endif /* !NCURSES_TERMCAP_H_incl */
+        \\
+        \\#if defined(__NCURSES_H)
+        \\extern NCURSES_EXPORT(int) vidputs(chtype, NCURSES_OUTC);
+        \\extern NCURSES_EXPORT(int) vidattr(chtype);
+        \\extern NCURSES_EXPORT(attr_t) term_attrs(void);
+        \\#endif /* __NCURSES_H */
+        \\
+        \\extern GCC_NORETURN NCURSES_EXPORT(void) exit_terminfo(int);
         \\
         \\#ifdef __cplusplus
         \\}
@@ -433,4 +522,29 @@ test "term header emitter writes counts and capability macros" {
     try std.testing.expect(std.mem.indexOf(u8, source, "#define auto_left_margin               CUR Booleans[0]\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, source, "#define columns                        CUR Numbers[0]\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, source, "#define bell                           CUR Strings[0]\n") != null);
+}
+
+test "term header emitter declares termios, capability variables and API" {
+    var table = try parse(std.testing.allocator, &.{fixture});
+    defer table.deinit(std.testing.allocator);
+
+    var header: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer header.deinit();
+    try emitTermH(&header.writer, table);
+    const source = header.written();
+
+    // termios so struct termios and tcgetattr() are visible from term.h alone.
+    try std.testing.expect(std.mem.indexOf(u8, source, "#include <termios.h>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, source, "#define TTY struct termios") != null);
+
+    // One variable per capability, typed by kind.
+    try std.testing.expect(std.mem.indexOf(u8, source, "extern NCURSES_EXPORT_VAR(NCURSES_SBOOL) auto_left_margin;\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, source, "extern NCURSES_EXPORT_VAR(short) columns;\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, source, "extern NCURSES_EXPORT_VAR(char *) bell;\n") != null);
+
+    // Name/code/fname tables and terminfo entry points.
+    try std.testing.expect(std.mem.indexOf(u8, source, "extern NCURSES_EXPORT_VAR(NCURSES_CONST char * const ) boolfnames[];\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, source, "extern NCURSES_EXPORT(int) setupterm(const char *, int, int *);\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, source, "extern NCURSES_EXPORT(int) tputs(const char *, int, int (*)(int));\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, source, "extern GCC_NORETURN NCURSES_EXPORT(void) exit_terminfo(int);\n") != null);
 }
