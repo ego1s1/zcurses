@@ -192,7 +192,7 @@ pub fn build(b: *std.Build) void {
 
     // Public headers: term.h is generated above, the rest are vendored from
     // the C ncurses 6.4 build so applications compile against the same API.
-    for ([_][]const u8{ "curses.h", "ncurses_dll.h", "unctrl.h", "panel.h", "menu.h", "form.h" }) |header| {
+    for ([_][]const u8{ "curses.h", "ncurses_dll.h", "unctrl.h", "panel.h", "menu.h", "form.h", "eti.h" }) |header| {
         const install_header = b.addInstallHeaderFile(b.path(b.fmt("include/{s}", .{header})), header);
         b.getInstallStep().dependOn(&install_header.step);
     }
