@@ -34,15 +34,8 @@ pub const chtype = c_uint;
 pub const attr_t = c_uint;
 pub const mmask_t = c_uint;
 
-/// integer-returning stubs report ERR.
-fn stubInt() callconv(.c) c_int {
-    return ERR;
-}
-
 // One @export per stub symbol. tools/symbol_diff.py reads this table.
 comptime {
-    // int: 1 symbols
-    @export(&stubInt, .{ .name = "ripoffline" });
 }
 
 // Implementation modules from tools/cabi_modules.txt. Importing each
@@ -64,9 +57,9 @@ comptime {
         _ = @import("cabi/slk.zig");
         _ = @import("cabi/extcolor.zig");
         _ = @import("cabi/misc2.zig");
+        _ = @import("cabi/ripoff.zig");
     }
 }
 
 test "stub helpers report failure" {
-    try std.testing.expectEqual(ERR, stubInt());
 }
