@@ -585,3 +585,256 @@ wunctrl_sp
 ```
 
 </details>
+
+---
+
+# Second measurement: 2026-12-23, base `8e6ab6b`
+
+Measured on 2026-12-23 against `main` at `8e6ab6b` (branch `audit/parity-rerun`,
+worktree `zcurses-wtaudit2`). Toolchain: Zig 0.17.1, Apple `cc` (clang), macOS
+arm64. The goal is measurement, not repair: no library bug found here is fixed
+in this branch.
+
+## Method
+
+Identical to the first audit above: the same upstream tree
+(`/Users/priyanshu/git/ncurses` at `87c2c84`, wide build in `build-wide/`), the
+same 25 programs, the same compile template and link profiles, and the same
+`ptyrun.py` harness (24x80 winsize, `TERM=xterm-256color`, 10 s timeout, 15 s
+for `test_delwin`, hex input chunks fed 0.25 s apart). The staged prefix is
+built from this worktree at `8e6ab6b` with `zig build --prefix <scratch>/stage`.
+
+Two additions, neither changing the zcurses build or its inputs:
+
+- The upstream reference binaries (`build-wide/test/<name>`) were run under
+  the same harness with the same inputs and timeouts, so run-stage outcomes can
+  be attributed (the first audit did this for `test_opaque` only). The
+  reference build was configured with `TERMINFO` pointing at a database without
+  `xterm-256color`, so its runs used `TERMINFO=/usr/share/terminfo`; the
+  zcurses binaries resolved the terminal database without an override.
+- A pass is a program that ran under the harness and exited 0. Exits and
+  timeouts identical to the reference are recorded as such, not as parity gaps.
+
+## Function-symbol completeness (8e6ab6b)
+
+`python3 tools/symbol_diff.py --lib <staged lib> --baseline tools/baseline/<lib>-... --no-stubs --list all`
+(without `--no-stubs` for ncursesw, to count stubs; all four baselines are the
+same Homebrew files as the first audit).
+
+| library | baseline | exported | missing | public | _sp | data | _nc_* internal | unexpected |
+|---------|---------:|---------:|--------:|-------:|----:|-----:|---------------:|-----------:|
+| ncursesw | 780 | 560 | 220 | 0 | 17 | 0 | 203 | 0 |
+| panelw | 18 | 18 | 0 | 0 | 0 | 0 | 0 | 0 |
+| menuw | 76 | 65 | 11 | 0 | 0 | 0 | 11 | 0 |
+| formw | 102 | 76 | 26 | 0 | 0 | 0 | 26 | 0 |
+
+Notes:
+
+- `libncursesw`: 560 implemented symbols, 0 stubs, 0 unexpected exports
+  (`result: PASS (0 stubs, 560 implemented, 0 unexpected symbols)`).
+- The `data` column is 0 for every library for the same reason as the first
+  audit: the baseline files contain function (`T`) symbols only. Data symbols
+  are measured separately below.
+- `_nc_* internal` for ncursesw still includes 30 names that are also `_sp`
+  variants; they are counted as internal, as before.
+- The 17 remaining `_sp` names: `del_curterm_sp`, `is_cbreak_sp`,
+  `is_echo_sp`, `is_nl_sp`, `is_raw_sp`, `putp_sp`, `restartterm_sp`,
+  `set_curterm_sp`, `tgetent_sp`, `tgetflag_sp`, `tgetnum_sp`, `tgetstr_sp`,
+  `tigetflag_sp`, `tigetnum_sp`, `tigetstr_sp`, `tputs_sp`, `unctrl_sp`.
+- No public (non-`_sp`) function is missing any more.
+- menuw missing (all internal, same names as the first audit):
+  `_nc_Calculate_Item_Length_and_Width`, `_nc_Calculate_Text_Width`,
+  `_nc_Connect_Items`, `_nc_Disconnect_Items`, `_nc_Draw_Menu`,
+  `_nc_Link_Items`, `_nc_Match_Next_Character_In_Item_Name`,
+  `_nc_New_TopRow_and_CurrentItem`, `_nc_Post_Item`, `_nc_Show_Menu`,
+  `_nc_menu_cursor_pos`.
+- formw missing (all internal, same names as the first audit):
+  `_nc_Copy_Argument`, `_nc_Copy_Type`, `_nc_First_Active_Field`,
+  `_nc_Free_Argument`, `_nc_Free_Type`, `_nc_Internal_Validation`,
+  `_nc_Make_Argument`, `_nc_Position_Form_Cursor`,
+  `_nc_Refresh_Current_Field`, `_nc_Set_Current_Field`, `_nc_Set_Form_Page`,
+  `_nc_Synchronize_Attributes`, `_nc_Synchronize_Options`, `_nc_TYPE_ALNUM`,
+  `_nc_TYPE_ALPHA`, `_nc_TYPE_ENUM`, `_nc_TYPE_INTEGER`, `_nc_TYPE_IPV4`,
+  `_nc_TYPE_NUMERIC`, `_nc_TYPE_REGEXP`, `_nc_Unset_Current_Field`,
+  `_nc_Widen_String`, `_nc_form_cursor`, `_nc_generic_fieldtype`,
+  `_nc_get_fieldbuffer`, `_nc_set_generic_fieldtype`.
+- panelw has no missing symbols.
+
+## Data-symbol completeness (supplementary, 8e6ab6b)
+
+Same direct `nm -g` comparison of non-text global symbols as the first audit
+(Mach-O leading underscore stripped, `__dso_handle` and `_mh_dylib_header`
+excluded), system libraries from `/opt/homebrew/opt/ncurses/lib`:
+
+| library | system data | zcurses data | missing public | missing _nc_* internal |
+|---------|------------:|-------------:|---------------:|----------------------:|
+| ncursesw | 50 | 12 | 14 | 24 |
+| panelw | 0 | 0 | 0 | 0 |
+| menuw | 2 | 0 | 0 | 2 |
+| formw | 10 | 7 | 0 | 3 |
+
+Newly exported data symbols from libncursesw (12): `COLORS`, `COLOR_PAIRS`,
+`COLS`, `ESCDELAY`, `LINES`, `TABSIZE`, `acs_map`, `cur_term`, `curscr`,
+`newscr`, `stdscr`, `ttytype`. `stdscr`, `COLS`, `LINES`, `curscr` and
+`acs_map` are exactly the five blockers named in the first audit's link errors.
+
+Public data symbols still missing from libncursesw (14): `BC`, `PC`, `SP`,
+`UP`, `boolcodes`, `boolfnames`, `boolnames`, `numcodes`, `numfnames`,
+`numnames`, `ospeed`, `strcodes`, `strfnames`, `strnames`.
+
+Internal data symbols still missing from libncursesw (24, unchanged):
+`_nc_check_termtype2`, `_nc_comment_end`, `_nc_comment_start`, `_nc_curr_col`,
+`_nc_curr_file_pos`, `_nc_curr_line`, `_nc_curr_token`, `_nc_disable_period`,
+`_nc_globals`, `_nc_head`, `_nc_nulls_sent`, `_nc_oldnums`, `_nc_prescreen`,
+`_nc_screen_chain`, `_nc_start_line`, `_nc_strict_bsd`,
+`_nc_suppress_warnings`, `_nc_syntax`, `_nc_tail`, `_nc_tinfo_fkeys`,
+`_nc_tparm_err`, `_nc_tracing`, `_nc_user_definable`, `_nc_wacs`.
+
+Internal data symbols missing from menuw: `_nc_Default_Item`, `_nc_Default_Menu`.
+Internal data symbols missing from formw: `_nc_Default_Field`, `_nc_Default_FieldType`, `_nc_Default_Form`.
+
+## Upstream test programs (8e6ab6b)
+
+Modules, libraries and the input fed per program are in the table; link
+profiles mirror the upstream Makefile. `compile`/`link`/`run` are OK/exit-status;
+`-` means the stage was not reached. Reference outcomes use the same harness.
+
+| program | modules | libs | input | compile | link | run | category | named cause |
+|---------|---------|------|-------|---------|------|-----|----------|-------------|
+| test_addchstr | - | ncursesw | abc\n, ESC | OK | FAIL | - | link error | undefined: _nc_doalloc |
+| test_addstr | - | ncursesw | abc\n, ESC | OK | OK | 0 | pass | - |
+| test_addwstr | - | ncursesw | abc\n, ESC | OK | OK | 0 | pass | - |
+| test_add_wchstr | - | ncursesw | abc\n, ESC | OK | FAIL | - | link error | undefined: _nc_doalloc |
+| test_delwin | - | ncursesw | \n x10 | OK | OK | 0 | pass | - |
+| test_instr | - | ncursesw | abc\n, ESC | OK | OK | 1 | runtime | exit 1 (usage; reference: same) |
+| test_inwstr | - | ncursesw | abc\n, ESC | OK | OK | 1 | runtime | exit 1 (usage; reference: same) |
+| test_opaque | - | ncursesw | q | OK | OK | 1 | runtime | exit 1 (reference: same) |
+| test_termattrs | - | ncursesw | - | OK | OK | 0 | pass | - |
+| test_getstr | popup_msg.c | ncursesw | abc\n, ESC | OK | OK | 1 | runtime | exit 1 (usage; reference: same) |
+| test_get_wstr | popup_msg.c | ncursesw | abc\n, ESC | OK | OK | 1 | runtime | exit 1 (usage; reference: same) |
+| test_unget_wch | - | ncursesw | a, b, ESC | OK | OK | 0 | pass | - |
+| test_arrays | - | ncursesw (tinfo) | - | FAIL | - | - | compile error | undeclared: boolfnames, exit_terminfo, numfnames, strfnames |
+| test_sgr | - | ncursesw (tinfo) | - | FAIL | - | - | compile error | undeclared: exit_terminfo |
+| test_tparm | - | ncursesw (tinfo) | - | FAIL | - | - | compile error | undeclared: exit_terminfo, tputs |
+| test_vid_puts | - | ncursesw (tinfo) | - | FAIL | - | - | compile error | undeclared: cursor_normal, exit_attribute_mode, exit_terminfo, orig_colors, orig_pair, tputs |
+| test_vidputs | - | ncursesw (tinfo) | - | FAIL | - | - | compile error | undeclared: cursor_normal, exit_attribute_mode, exit_terminfo, orig_colors, orig_pair, tputs |
+| test_mouse | - | ncursesw | q | FAIL | - | - | compile error | incomplete: struct termios; undeclared: tcgetattr and termios macros |
+| color_set | - | ncursesw | - | OK | OK | TIMEOUT | timeout | interactive wait (reference: same) |
+| firstlast | - | formw, menuw, panelw, ncursesw | q | OK | OK | TIMEOUT | timeout | interactive wait (reference: same) |
+| demo_menus | - | formw, menuw, panelw, ncursesw | q | OK | OK | TIMEOUT | timeout | interactive wait (reference: same) |
+| demo_panels | - | formw, menuw, panelw, ncursesw | q | OK | OK | TIMEOUT | timeout | interactive wait (reference: same) |
+| demo_forms | edit_field.c, popup_msg.c | formw, menuw, panelw, ncursesw | q | OK | FAIL | - | link error | undefined: _nc_doalloc |
+| chgat | popup_msg.c | ncursesw | q | OK | OK | 0 | pass | - |
+| movewindow | popup_msg.c | ncursesw | q | OK | FAIL | - | link error | undefined: _nc_doalloc |
+
+Totals: 25 selected, 6 pass, 6 compile errors, 4 link errors, 5 runtime exits
+(all identical to the upstream reference), 4 timeouts (all identical to the
+upstream reference).
+
+### Compile errors (6)
+
+Still missing declarations in zcurses' installed headers.
+
+| program | missing names | first upstream error |
+|---------|---------------|----------------------|
+| test_arrays | `boolfnames`, `numfnames`, `strfnames`, `exit_terminfo` | `test_arrays.c:79:27: error: use of undeclared identifier 'boolfnames'` |
+| test_sgr | `exit_terminfo` | `test_sgr.c:327:5: error: call to undeclared function 'exit_terminfo'` |
+| test_tparm | `exit_terminfo`, `tputs` | `test_tparm.c:50:5: error: call to undeclared function 'exit_terminfo'` |
+| test_vid_puts | `cursor_normal`, `exit_attribute_mode`, `exit_terminfo`, `orig_colors`, `orig_pair`, `tputs` | `test_vid_puts.c:57:2: error: call to undeclared function 'tputs'` |
+| test_vidputs | `cursor_normal`, `exit_attribute_mode`, `exit_terminfo`, `orig_colors`, `orig_pair`, `tputs` | `test_vidputs.c:57:2: error: call to undeclared function 'tputs'` |
+| test_mouse | `struct termios` and its macros (`BRKINT`, `CSIZE`, `ECHO`, `ECHONL`, `ICANON`, `ICRNL`, `IEXTEN`, `IGNBRK`, `IGNCR`, `INLCR`, `ISIG`, `ISTRIP`, `IXON`, `OPOST`, `PARENB`, `PARMRK`), `tcgetattr` | `test_mouse.c:41:20: error: variable has incomplete type 'struct termios'` |
+
+`exit_terminfo` is now exported by the library (see the function table) but is
+still not declared in the installed headers, so the five terminfo tests above
+still fail to compile. `test_mouse` still fails because zcurses' generated
+`term.h` does not include `<termios.h>`.
+
+### Link errors (4)
+
+| undefined symbol | kind | programs |
+|------------------|------|---------:|
+| `_nc_doalloc` | function | 4 |
+
+Programs: `test_addchstr`, `test_add_wchstr`, `demo_forms`, `movewindow`.
+`_nc_doalloc` is still absent from the staged libncursesw, as expected until a
+parallel slice lands. No other symbol is undefined in any link: `stdscr`,
+`COLS`, `LINES`, `curscr`, `acs_map`, `unctrl` and `setupterm` no longer appear
+in any link line.
+
+### Runtime exits (5)
+
+| program | run | reference | output |
+|---------|----:|----------:|--------|
+| test_instr | 1 | 1 | usage text (`Usage: test_instr [options] [file1 [...]]`) |
+| test_inwstr | 1 | 1 | usage text |
+| test_opaque | 1 | 1 | `This program requires the ncurses library` |
+| test_getstr | 1 | 1 | usage text |
+| test_get_wstr | 1 | 1 | usage text |
+
+Every exit matches the upstream reference under the same harness. The four
+usage exits happen because these programs expect a file argument, not the pty
+input; `test_opaque` exits 1 in both builds because `NCURSES_OPAQUE` is 0 in
+each `curses.h`, so both compile the fallback `main` (same finding as the first
+audit).
+
+### Timeouts (4)
+
+| program | timeout | reference | cause |
+|---------|--------:|----------:|-------|
+| color_set | 10 s | TIMEOUT | waits for a key; no input configured |
+| firstlast | 10 s | TIMEOUT | form demo keeps waiting after `q` |
+| demo_menus | 10 s | TIMEOUT | menu demo keeps waiting after `q` |
+| demo_panels | 10 s | TIMEOUT | panel demo keeps waiting after `q` |
+
+All four also time out in the upstream reference binaries with the same inputs,
+so these are interactive waits, not zcurses-specific hangs.
+
+### Delta versus the first audit (2629ada → 8e6ab6b)
+
+| measure | 2629ada (first) | 8e6ab6b (this) | delta |
+|---------|----------------:|---------------:|------:|
+| ncursesw exported functions | 432 | 560 | +128 |
+| ncursesw missing functions | 348 | 220 | -128 |
+| ... missing public (non-`_sp`) | 18 | 0 | -18 |
+| ... missing `_sp` | 127 | 17 | -110 |
+| ... missing `_nc_* internal` | 203 | 203 | 0 |
+| ncursesw unexpected exports | 0 | 0 | 0 |
+| ncursesw exported data symbols | 0 | 12 | +12 |
+| ncursesw missing public data | 26 | 14 | -12 |
+| ncursesw missing internal data | 24 | 24 | 0 |
+| panelw / menuw / formw missing functions | 0 / 11 / 26 | 0 / 11 / 26 | 0 |
+| pass (run exit 0) | 0 | 6 | +6 |
+| compile errors | 6 | 6 | 0 |
+| link errors | 18 | 4 | -14 |
+| runtime exits | 1 | 5 | +4 |
+| timeouts | 0 | 4 | +4 |
+
+The 128 fixed function symbols are exactly the 18 public and 110 `_sp` names;
+no `_nc_*` internal name was added, and the current missing set is a strict
+subset of the first audit's (0 newly missing). The 14 programs that moved from
+link error to run: `test_addstr`, `test_addwstr`, `test_delwin`, `test_instr`,
+`test_inwstr`, `test_termattrs`, `test_getstr`, `test_get_wstr`,
+`test_unget_wch`, `color_set`, `firstlast`, `demo_menus`, `demo_panels`,
+`chgat`.
+
+## Reproducing (8e6ab6b)
+
+Same commands as the first audit, with the stage built from this worktree:
+
+```sh
+# 1. stage
+zig build --prefix <scratch>/stage
+# 2. symbol completeness
+python3 tools/symbol_diff.py --lib <scratch>/stage/lib/libncursesw.6.4.0.dylib \
+    --baseline tools/baseline/libncursesw6-homebrew-macos-arm64.txt --no-stubs --list all
+# (panelw, menuw and formw with their baselines and --no-stubs, as above)
+# 3. compile/link/run one program (example: test_addstr)
+cc -O1 -g -DHAVE_CONFIG_H -D_DARWIN_C_SOURCE -DNDEBUG -DDATA_DIR="/usr/share/terminfo" \
+   -I<scratch>/stage/include -I/Users/priyanshu/git/ncurses/build-wide/include \
+   -I/Users/priyanshu/git/ncurses/include -I/Users/priyanshu/git/ncurses/test \
+   -c /Users/priyanshu/git/ncurses/test/test_addstr.c -o test_addstr.o
+cc test_addstr.o -L<scratch>/stage/lib -Wl,-rpath,<scratch>/stage/lib \
+   -lncursesw -lutil -o test_addstr
+python3 ptyrun.py --timeout 10 --log test_addstr.log \
+   --input-hex 6162630a,1b -- ./test_addstr
+```
