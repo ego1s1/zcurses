@@ -39,27 +39,10 @@ fn stubInt() callconv(.c) c_int {
     return ERR;
 }
 
-/// other pointer-returning stubs report NULL.
-fn stubPointer() callconv(.c) ?*anyopaque {
-    return null;
-}
-
 // One @export per stub symbol. tools/symbol_diff.py reads this table.
 comptime {
-    // int: 11 symbols
-    @export(&stubInt, .{ .name = "deleteln" });
-    @export(&stubInt, .{ .name = "insertln" });
-    @export(&stubInt, .{ .name = "mcprint" });
-    @export(&stubInt, .{ .name = "mvderwin" });
-    @export(&stubInt, .{ .name = "redrawwin" });
+    // int: 1 symbols
     @export(&stubInt, .{ .name = "ripoffline" });
-    @export(&stubInt, .{ .name = "scrl" });
-    @export(&stubInt, .{ .name = "set_tabsize" });
-    @export(&stubInt, .{ .name = "use_window" });
-    @export(&stubInt, .{ .name = "wdeleteln" });
-    @export(&stubInt, .{ .name = "winsertln" });
-    // pointer: 1 symbols
-    @export(&stubPointer, .{ .name = "wunctrl" });
 }
 
 // Implementation modules from tools/cabi_modules.txt. Importing each
@@ -80,10 +63,10 @@ comptime {
         _ = @import("cabi/termstate.zig");
         _ = @import("cabi/slk.zig");
         _ = @import("cabi/extcolor.zig");
+        _ = @import("cabi/misc2.zig");
     }
 }
 
 test "stub helpers report failure" {
     try std.testing.expectEqual(ERR, stubInt());
-    try std.testing.expectEqual(@as(?*anyopaque, null), stubPointer());
 }

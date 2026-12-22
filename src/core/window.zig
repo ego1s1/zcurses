@@ -71,6 +71,10 @@ pub const Window = struct {
     use_keypad: bool = false,
     /// C win->_notimeout: no timeout on function-key sequences.
     notimeout: bool = false,
+    /// Tab stop width used by addch's tab expansion. C keeps one TABSIZE per
+    /// SCREEN; the merged tree stores it per window and set_tabsize updates
+    /// every window of the current screen.
+    tabsize: usize = 8,
     /// C win->_bkgd and _bkgrnd: the background cell held by the window.
     /// The C struct keeps a chtype and a cchar_t; one wide cell holds both
     /// views and the narrow chtype is derived from it. The merged erase
