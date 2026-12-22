@@ -60,6 +60,7 @@ comptime {
         _ = @import("cabi/ripoff.zig");
         _ = @import("cabi/sp.zig");
         _ = @import("cabi/tinfoquery.zig");
+        _ = @import("cabi/internal.zig");
     }
 }
 

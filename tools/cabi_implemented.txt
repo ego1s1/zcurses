@@ -579,3 +579,4 @@ vid_puts_sp
 vidattr_sp
 vidputs_sp
 wunctrl_sp
+_nc_doalloc
