@@ -52,6 +52,7 @@
 const std = @import("std");
 const cabi = @import("../cabi.zig");
 const attr = @import("../core/attr.zig");
+const data = @import("data.zig");
 const lifecycle = @import("../core/lifecycle.zig");
 const screen = @import("../core/screen.zig");
 const db = @import("../tinfo/db.zig");
@@ -436,6 +437,9 @@ export fn setupterm(tname: ?[*:0]const u8, Filedes: c_int, errret: ?*c_int) call
             if (sp.prog_tty == null) sp.prog_tty = saved.current;
         } else |_| {}
     }
+    // Republish the capability variables and termcap globals from the entry
+    // just installed (C refreshes PC, UP, BC and ospeed here too).
+    data.publishTerm(sp);
     return OK;
 }
 
@@ -461,6 +465,9 @@ export fn restartterm(termp: ?[*:0]const u8, filenum: c_int, errret: ?*c_int) ca
     sp.raw = saved_flags.raw;
     sp.nl = saved_flags.nl;
     _ = reset_prog_mode();
+    // setupterm already published; re-read ospeed after the mode reset, as C's
+    // restartterm re-runs baudrate.
+    data.publishTerm(sp);
     return OK;
 }
 
@@ -487,6 +494,7 @@ export fn set_curterm(term: ?*TERMINAL) callconv(.c) ?*TERMINAL {
         saved_term_valid = false;
     }
     sp.termtype = incoming;
+    data.publishTerm(sp);
     return if (saved_term_valid) &saved_term else null;
 }
 
