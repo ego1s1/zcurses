@@ -148,10 +148,10 @@
  * Definitions used to make WINDOW and similar structs opaque.
  */
 #ifndef NCURSES_INTERNALS
-#define NCURSES_OPAQUE       0
-#define NCURSES_OPAQUE_FORM  0
-#define NCURSES_OPAQUE_MENU  0
-#define NCURSES_OPAQUE_PANEL 0
+#define NCURSES_OPAQUE       1
+#define NCURSES_OPAQUE_FORM  1
+#define NCURSES_OPAQUE_MENU  1
+#define NCURSES_OPAQUE_PANEL 1
 #endif
 
 /*
