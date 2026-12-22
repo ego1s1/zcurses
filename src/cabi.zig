@@ -58,6 +58,7 @@ comptime {
         _ = @import("cabi/extcolor.zig");
         _ = @import("cabi/misc2.zig");
         _ = @import("cabi/ripoff.zig");
+        _ = @import("cabi/sp.zig");
     }
 }
 
