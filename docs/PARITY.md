@@ -1323,3 +1323,288 @@ cc cardfile.o -L<scratch>/stage/lib -Wl,-rpath,<scratch>/stage/lib \
    -lformw -lmenuw -lpanelw -lncursesw -lutil -o cardfile
 python3 ptyrun.py --timeout 10 --log cardfile.log --input-hex 71 -- ./cardfile
 ```
+
+---
+
+# Fifth measurement: 2026-12-23, base `92a8ca5`
+
+Measured on 2026-12-23 against `main` at `92a8ca5` (branch `audit/parity-rerun5`, worktree `zcurses-wtaudit5`). Toolchain: Zig 0.17.1, Apple `cc` (clang), macOS arm64. The goal is measurement, not repair: no library bug found here is fixed in this branch.
+
+## Method
+
+Identical to the fourth audit above: the same upstream tree (`/Users/priyanshu/git/ncurses` at `87c2c84`, wide build in `build-wide/`), the same compile template, link profiles, module sources (from `test/programs`), per-program inputs and timeouts, and the same `ptyrun.py` harness (24x80 winsize, `TERM=xterm-256color`, 10 s timeout, 15 s for `test_delwin`, hex input chunks fed 0.25 s apart). The staged prefix is built from this worktree at `92a8ca5` with `zig build --prefix <scratch>/stage`.
+
+This run covers all 85 entries of `test/programs` in one driver: the 25 programs of the first three audits and the 60 of the fourth, with the same per-program rows (source, modules, link profile, input chunks, timeout) recorded in the earlier sections. Every one of the 85 upstream reference binaries (`build-wide/test/<name>`) was run under the same harness with the same inputs and timeout, with `TERMINFO=/usr/share/terminfo` as in the second, third and fourth audits. A pass is a program that ran under the harness and exited 0; exits and timeouts identical to the reference are recorded as such, not as parity gaps.
+
+## Function-symbol completeness (92a8ca5)
+
+`python3 tools/symbol_diff.py --lib <staged lib> --baseline tools/baseline/<lib>-...txt --list all`
+(with `--no-stubs` for panelw, menuw and formw; ncursesw keeps stub counting).
+
+| library | baseline | exported | missing | public | _sp | data | _nc_* internal | unexpected |
+|---------|---------:|---------:|--------:|-------:|----:|-----:|---------------:|-----------:|
+| ncursesw | 780 | 578 | 202 | 0 | 0 | 0 | 202 | 0 |
+| panelw | 18 | 18 | 0 | 0 | 0 | 0 | 0 | 0 |
+| menuw | 76 | 65 | 11 | 0 | 0 | 0 | 11 | 0 |
+| formw | 102 | 76 | 26 | 0 | 0 | 0 | 26 | 0 |
+
+Notes:
+
+- `libncursesw`: 578 implemented symbols, 0 stubs, 0 unexpected exports (`result: PASS (0 stubs, 578 implemented, 0 unexpected symbols)`). Every number is unchanged from the fourth audit.
+- All 202 missing names are `_nc_*` internals: no public (non-`_sp`) function and no `_sp` function is missing.
+- The `data` column is 0 for every library because the baseline files contain function (`T`) symbols only. Data symbols are measured separately below.
+- menuw and formw still miss the same all-internal names as the earlier audits (11 and 26); panelw has no missing symbols.
+
+## Data-symbol completeness (supplementary, 92a8ca5)
+
+Same direct `nm -g` comparison of non-text global symbols as the earlier audits (Mach-O leading underscore stripped, `__dso_handle` and `_mh_dylib_header` excluded), system libraries from `/opt/homebrew/opt/ncurses/lib`:
+
+| library | system data | zcurses data | missing public | missing _nc_* internal |
+|---------|------------:|-------------:|---------------:|----------------------:|
+| ncursesw | 50 | 525 | 0 | 22 |
+| panelw | 0 | 0 | 0 | 0 |
+| menuw | 2 | 0 | 0 | 2 |
+| formw | 10 | 7 | 0 | 3 |
+
+`_nc_wacs` and `_nc_tinfo_fkeys` are now exported, so `zcurses data` is 525 (was 523) and the missing internal count is 22 (was 24). Public data symbols missing from libncursesw: none.
+
+Internal data symbols still missing from libncursesw (22): `_nc_check_termtype2`, `_nc_comment_end`, `_nc_comment_start`, `_nc_curr_col`, `_nc_curr_file_pos`, `_nc_curr_line`, `_nc_curr_token`, `_nc_disable_period`, `_nc_globals`, `_nc_head`, `_nc_nulls_sent`, `_nc_oldnums`, `_nc_prescreen`, `_nc_screen_chain`, `_nc_start_line`, `_nc_strict_bsd`, `_nc_suppress_warnings`, `_nc_syntax`, `_nc_tail`, `_nc_tparm_err`, `_nc_tracing`, `_nc_user_definable`.
+
+Internal data symbols missing from menuw: `_nc_Default_Item`, `_nc_Default_Menu`. From formw: `_nc_Default_Field`, `_nc_Default_FieldType`, `_nc_Default_Form`.
+
+## Upstream test programs (92a8ca5, all 85)
+
+Modules, libraries and the input fed per program are in the table; link profiles mirror the upstream Makefile. `compile`/`link`/`run` are OK/exit-status; `ref` is the upstream reference binary under the same harness; `-` means the stage was not reached.
+
+| program | modules | libs | input | compile | link | run | ref | category | named cause |
+|---------|---------|------|-------|---------|------|-----|-----|----------|-------------|
+| test_addchstr | - | ncursesw | abc\n, ESC | OK | OK | 0 | 0 | pass | - |
+| test_addstr | - | ncursesw | abc\n, ESC | OK | OK | 0 | 0 | pass | - |
+| test_addwstr | - | ncursesw | abc\n, ESC | OK | OK | 0 | 0 | pass | - |
+| test_add_wchstr | - | ncursesw | abc\n, ESC | OK | OK | 0 | 0 | pass | - |
+| test_delwin | - | ncursesw | \n x10 | OK | OK | 0 | 0 | pass | - |
+| test_instr | - | ncursesw | abc\n, ESC | OK | OK | 1 | 1 | runtime | exit 1 (usage; reference: same) |
+| test_inwstr | - | ncursesw | abc\n, ESC | OK | OK | 1 | 1 | runtime | exit 1 (usage; reference: same) |
+| test_opaque | - | ncursesw | q | OK | OK | 1 | 1 | runtime | exit 1 (usage; reference exits 1 with fallback message) |
+| test_termattrs | - | ncursesw | - | OK | OK | 0 | 0 | pass | - |
+| test_getstr | popup_msg.c | ncursesw | abc\n, ESC | OK | OK | 1 | 1 | runtime | exit 1 (usage; reference: same) |
+| test_get_wstr | popup_msg.c | ncursesw | abc\n, ESC | OK | OK | 1 | 1 | runtime | exit 1 (usage; reference: same) |
+| test_unget_wch | - | ncursesw | a, b, ESC | OK | OK | 0 | 0 | pass | - |
+| test_arrays | - | ncursesw (tinfo) | - | OK | OK | 0 | 0 | pass | - |
+| test_sgr | - | ncursesw (tinfo) | - | OK | OK | 0 | 0 | pass | - |
+| test_tparm | - | ncursesw (tinfo) | - | OK | OK | 0 | 0 | pass | - |
+| test_vid_puts | - | ncursesw (tinfo) | - | OK | OK | 0 | 0 | pass | - |
+| test_vidputs | - | ncursesw (tinfo) | - | OK | OK | 0 | 0 | pass | - |
+| test_mouse | - | ncursesw | q | OK | OK | TIMEOUT | TIMEOUT | timeout | interactive wait (reference: same) |
+| color_set | - | ncursesw | - | OK | OK | TIMEOUT | TIMEOUT | timeout | interactive wait (reference: same) |
+| firstlast | - | formw, menuw, panelw, ncursesw | q | OK | OK | TIMEOUT | TIMEOUT | timeout | interactive wait (reference: same) |
+| demo_menus | - | formw, menuw, panelw, ncursesw | q | OK | OK | TIMEOUT | TIMEOUT | timeout | interactive wait (reference: same) |
+| demo_panels | - | formw, menuw, panelw, ncursesw | q | OK | OK | TIMEOUT | TIMEOUT | timeout | interactive wait (reference: same) |
+| demo_forms | edit_field.c, popup_msg.c | formw, menuw, panelw, ncursesw | q | OK | OK | TIMEOUT | TIMEOUT | timeout | interactive wait (reference: same) |
+| chgat | popup_msg.c | ncursesw | q | OK | OK | 0 | 0 | pass | - |
+| movewindow | popup_msg.c | ncursesw | q | OK | OK | 0 | 0 | pass | - |
+| back_ground | dump_window.c | ncursesw | q | OK | OK | TIMEOUT | TIMEOUT | timeout | interactive wait (reference: same) |
+| background | dump_window.c | ncursesw | q | OK | OK | TIMEOUT | TIMEOUT | timeout | interactive wait (reference: same) |
+| blue | - | ncursesw | q | OK | OK | 0 | 0 | pass | - |
+| bs | - | ncursesw | q | OK | OK | TIMEOUT | TIMEOUT | timeout | interactive wait (reference: same) |
+| cardfile | - | formw, menuw, panelw, ncursesw | - | OK | OK | TIMEOUT | TIMEOUT | timeout | interactive wait (reference: same) |
+| clip_printw | popup_msg.c | ncursesw | q | OK | OK | 0 | 0 | pass | - |
+| color_content | - | ncursesw | q | OK | OK | 0 | 0 | pass | - |
+| combine | dump_window.c, popup_msg.c | ncursesw | q | OK | OK | 0 | 0 | pass | - |
+| demo_altkeys | - | ncursesw | q | OK | OK | 0 | 0 | pass | - |
+| demo_defkey | - | ncursesw | q | OK | OK | 0 | 0 | pass | - |
+| demo_keyok | - | ncursesw | q | OK | OK | TIMEOUT | TIMEOUT | timeout | interactive wait (reference: same) |
+| demo_new_pair | popup_msg.c | formw, menuw, panelw, ncursesw | q | OK | OK | 0 | 0 | pass | - |
+| demo_tabs | - | ncursesw | q | OK | OK | 0 | 0 | pass | - |
+| demo_termcap | - | ncursesw (tinfo) | - | OK | OK | 0 | 0 | pass | - |
+| demo_terminfo | - | ncursesw (tinfo) | - | OK | OK | 0 | 0 | pass | - |
+| ditto | - | ncursesw | q | OK | OK | TIMEOUT | TIMEOUT | timeout | interactive wait (reference: same) |
+| dots | - | ncursesw (tinfo) | q | OK | OK | TIMEOUT | TIMEOUT | timeout | interactive wait (reference: same) |
+| dots_curses | - | ncursesw | q | OK | OK | TIMEOUT | TIMEOUT | timeout | interactive wait (reference: same) |
+| dots_mvcur | - | ncursesw | q | OK | OK | TIMEOUT | TIMEOUT | timeout | interactive wait (reference: same) |
+| dots_termcap | - | ncursesw (tinfo) | q | OK | OK | TIMEOUT | TIMEOUT | timeout | interactive wait (reference: same) |
+| dots_xcurses | - | ncursesw | q | OK | OK | TIMEOUT | TIMEOUT | timeout | interactive wait (reference: same) |
+| dup_field | edit_field.c, popup_msg.c | formw, menuw, panelw, ncursesw | q | OK | OK | TIMEOUT | TIMEOUT | timeout | interactive wait (reference: same) |
+| echochar | - | ncursesw | q | OK | OK | TIMEOUT | TIMEOUT | timeout | interactive wait (reference: same) |
+| extended_color | - | ncursesw | q | OK | OK | TIMEOUT | TIMEOUT | timeout | interactive wait (reference: same) |
+| filter | - | ncursesw | \n | OK | OK | 0 | 0 | pass | - |
+| firework | - | ncursesw | q | OK | OK | 0 | 0 | pass | - |
+| foldkeys | - | ncursesw | - | OK | OK | TIMEOUT | TIMEOUT | timeout | interactive wait (reference: same) |
+| form_driver_w | popup_msg.c | formw, menuw, panelw, ncursesw | q | OK | OK | TIMEOUT | TIMEOUT | timeout | interactive wait (reference: same) |
+| gdc | - | ncursesw | q | OK | OK | 0 | 0 | pass | - |
+| hanoi | - | ncursesw | q | OK | OK | 0 | 0 | pass | - |
+| hashtest | - | ncursesw | q | OK | OK | 0 | 0 | pass | - |
+| inch_wide | popup_msg.c | ncursesw | abc\n, ESC | OK | OK | 1 | 1 | runtime | exit 1 (usage; reference: same) |
+| inchs | popup_msg.c | ncursesw | abc\n, ESC | OK | OK | 1 | 1 | runtime | exit 1 (usage; reference: same) |
+| ins_wide | - | ncursesw | abc\n, ESC | OK | OK | 0 | 0 | pass | - |
+| insdelln | popup_msg.c | ncursesw | abc\n, ESC | OK | OK | TIMEOUT | TIMEOUT | timeout | interactive wait (reference: same) |
+| inserts | - | ncursesw | abc\n, ESC | OK | OK | 0 | 0 | pass | - |
+| key_names | - | ncursesw | - | OK | OK | 0 | 0 | pass | - |
+| keynames | - | ncursesw | - | OK | OK | 0 | 0 | pass | - |
+| knight | - | ncursesw | q | OK | OK | TIMEOUT | TIMEOUT | timeout | interactive wait (reference: same) |
+| list_keys | - | ncursesw (tinfo) | - | OK | OK | 0 | 0 | pass | - |
+| lrtest | - | ncursesw | q | OK | OK | 0 | 0 | pass | - |
+| move_field | edit_field.c, popup_msg.c | formw, menuw, panelw, ncursesw | q | OK | OK | TIMEOUT | TIMEOUT | timeout | interactive wait (reference: same) |
+| ncurses | - | formw, menuw, panelw, ncursesw | q | OK | OK | TIMEOUT | TIMEOUT | timeout | interactive wait (reference: same) |
+| newdemo | - | ncursesw | q | OK | OK | TIMEOUT | TIMEOUT | timeout | interactive wait (reference: same) |
+| padview | popup_msg.c | ncursesw | - | OK | OK | 1 | 1 | runtime | exit 1 (usage; reference: same) |
+| pair_content | - | ncursesw | q | OK | OK | 0 | 0 | pass | - |
+| picsmap | - | ncursesw | - | OK | OK | 1 | 1 | runtime | exit 1 (usage; reference: same) |
+| railroad | - | ncursesw (tinfo) | - | OK | OK | TIMEOUT | TIMEOUT | timeout | interactive wait (reference: same) |
+| rain | popup_msg.c | ncursesw | q | OK | OK | 0 | 0 | pass | - |
+| redraw | popup_msg.c | ncursesw | q | OK | OK | 0 | 0 | pass | - |
+| savescreen | popup_msg.c | ncursesw | - | OK | OK | TIMEOUT | TIMEOUT | timeout | interactive wait (reference: same) |
+| sp_tinfo | - | ncursesw (tinfo) | - | OK | OK | 0 | 0 | pass | - |
+| tclock | - | ncursesw | q | OK | OK | 0 | 0 | pass | - |
+| test_setupterm | - | ncursesw | - | OK | OK | 0 | 0 | pass | - |
+| testaddch | - | ncursesw | q | OK | OK | 0 | 0 | pass | - |
+| testcurs | - | ncursesw | q | OK | OK | 0 | 0 | pass | - |
+| testscanw | - | ncursesw | 0\n | OK | OK | 0 | 0 | pass | - |
+| view | popup_msg.c | ncursesw | - | OK | OK | 1 | 1 | runtime | exit 1 (usage; reference: same) |
+| worm | - | ncursesw | q | OK | OK | 0 | 0 | pass | - |
+| xmas | - | ncursesw | q | OK | OK | 0 | 0 | pass | - |
+
+Totals: 85 selected, 46 pass, 0 compile errors, 0 link errors, 10 runtime
+exits (all identical to the upstream reference), 29 timeouts (all identical to
+the upstream reference). All 85 programs match their reference outcome.
+
+### Runtime exits (10)
+
+| program | run | reference | output |
+|---------|----:|----------:|--------|
+| test_instr | 1 | 1 | usage text (`Usage: test_instr [options] [file1 [...]]`) |
+| test_inwstr | 1 | 1 | usage text |
+| test_opaque | 1 | 1 | usage text (reference: `This program requires the ncurses library`) |
+| test_getstr | 1 | 1 | usage text |
+| test_get_wstr | 1 | 1 | usage text |
+| inch_wide | 1 | 1 | usage text |
+| inchs | 1 | 1 | usage text |
+| padview | 1 | 1 | usage text |
+| picsmap | 1 | 1 | usage text |
+| view | 1 | 1 | usage text |
+
+Nine are usage exits: these programs want a file argument, not the pty input.
+`test_opaque` is the exception in output only: `NCURSES_OPAQUE` is now 1 in
+zcurses' `curses.h` (it was 0 in the earlier audits), so the real `main` is
+compiled and it exits 1 with usage text; the reference still compiles the
+fallback `main` and prints `This program requires the ncurses library`. Both
+exit 1.
+
+### Timeouts (29)
+
+All 29 also time out in the reference binary under the same harness and
+inputs: `test_mouse`, `color_set`, `firstlast`, `demo_menus`, `demo_panels`,
+`demo_forms`, `back_ground`, `background`, `bs`, `cardfile`, `demo_keyok`,
+`ditto`, `dots`, `dots_curses`, `dots_mvcur`, `dots_termcap`, `dots_xcurses`,
+`dup_field`, `echochar`, `extended_color`, `foldkeys`, `form_driver_w`,
+`insdelln`, `knight`, `move_field`, `ncurses`, `newdemo`, `railroad`,
+`savescreen`.
+
+They are interactive waits or animation loops, not zcurses-specific hangs.
+Several of them flush less screen output than their reference before the wait:
+a probe that runs `initscr(); printw("BEFORE-GETCH"); getch();` writes only
+the alternate-screen entry sequence to the pty with the staged library, while
+the upstream reference writes `BEFORE-GETCH` before blocking. Upstream
+`wgetch` refreshes the window first (`ncurses/base/lib_getch.c` calls
+`recur_wrefresh`/`wrefresh`); zcurses' `wgetch`/`getch`
+(`src/cabi/input.zig`) go straight to `readKey`. This changes no exit outcome
+in this audit (e.g. `foldkeys` and `color_set` still time out exactly like
+their references), but it is a measured behavior difference.
+
+### Reference mismatches
+
+None. Every program's compile, link and run outcome matches its reference,
+and the five fourth-audit differences (`combine`, `demo_defkey`,
+`dots_termcap`, `foldkeys`, `railroad`) and the two fourth-audit compile
+errors (`ncurses`, `sp_tinfo`) are gone.
+
+## Delta versus fourth audit (ea95e73 → 92a8ca5)
+
+| measure | ea95e73 (fourth) | 92a8ca5 (this) | delta |
+|---------|-----------------:|---------------:|------:|
+| ncursesw exported functions | 578 | 578 | 0 |
+| ncursesw missing functions | 202 | 202 | 0 |
+| ... missing public (non-`_sp`) | 0 | 0 | 0 |
+| ... missing `_sp` | 0 | 0 | 0 |
+| ... missing `_nc_* internal` | 202 | 202 | 0 |
+| ncursesw unexpected exports | 0 | 0 | 0 |
+| ncursesw exported data symbols | 523 | 525 | +2 |
+| ncursesw missing public data | 0 | 0 | 0 |
+| ncursesw missing internal data | 24 | 22 | -2 |
+| panelw / menuw / formw missing functions | 0 / 11 / 26 | 0 / 11 / 26 | 0 |
+| pass (run exit 0) | 44 | 46 | +2 |
+| compile errors | 2 | 0 | -2 |
+| link errors | 0 | 0 | 0 |
+| runtime exits | 13 | 10 | -3 |
+| timeouts | 26 | 29 | +3 |
+| reference-identical programs | 78 | 85 | +7 |
+| reference mismatches | 5 | 0 | -5 |
+
+The fourth-audit column is its cumulative row over 85 programs (44 pass, 13
+runtime exits, 26 timeouts, 2 compile errors); its 78 reference-identical
+programs are the third audit's 25 plus the 53 of 58 that matched in the
+fourth audit's 60-program batch.
+
+Seven programs changed outcome, all now matching their reference:
+
+- `combine` (TIMEOUT → pass 0): the `getcurx` hang in `do_row` is gone. A probe
+  (`combine_probe.c` from the fourth audit's scratch) now reports cursor
+  columns 9, 10, ... 16 after eight `addwstr` calls where the fourth audit
+  measured 0 every iteration. Cause: `8f80bd4` makes `WINDOW` opaque, so
+  `getcurx` calls the accessor instead of reading a C struct field at the wrong
+  offset.
+- `demo_defkey` (SIGABRT 134 → pass 0): `free(keybound(...))` no longer aborts;
+  cause `0c0b0ce` (keybound returns an owned malloc'd copy).
+- `dots_termcap` (exit 1 → TIMEOUT like reference) and `railroad` (exit 0 →
+  TIMEOUT like reference): the fourth audit's probe showed `tgetent()` = -1.
+  It now returns 1 with `li=24 co=80` from `tgetent_probe.c`, with and without
+  `TERMINFO=/usr/share/terminfo`; cause `99f04f2` (keep the tgetent entry and
+  resolve names without a screen).
+- `foldkeys` (SIGSEGV 139 → TIMEOUT like reference): the fourth audit's
+  keyname probe found byte-style names above `KEY_MAX`; the same probe now
+  prints `done shown=0` (no name that `tigetstr` rejects); cause `0c0b0ce`
+  (match C keyname ranges).
+- `ncurses` (compile error → TIMEOUT like reference): `max_pairs` is a macro
+  in `term.h` as upstream, so `#undef max_pairs` plus `static int max_pairs`
+  compiles; cause `5ff733a` (capability macros in `term.h`).
+- `sp_tinfo` (compile error → pass 0): the `_sp` prototypes are declared;
+  cause `5ff733a` (screened terminfo declarations).
+
+The other landed fixes move no measured outcome: `_nc_doalloc` was already
+exported (0 link errors), the capability variables and name tables were
+already complete (0 public data missing), `67db22b` (printw through libc
+`vsnprintf`) keeps `testscanw`/`tclock` passing, `4e97695` changes only the
+data-symbol table (`_nc_wacs`, `_nc_tinfo_fkeys`), and `92a8ca5` / `d0ab1ed`
+(Linux CI and terminfo leaf probing) change no macOS test result.
+
+## Remaining named gaps (92a8ca5)
+
+- Function symbols: libncursesw still misses 202 `_nc_*` internals (no
+  public or `_sp` name), menuw 11 internals, formw 26 internals; panelw none.
+  The set is unchanged from the fourth audit.
+- Data symbols: libncursesw still misses 22 `_nc_*` internals (listed above),
+  menuw 2, formw 3; no public data symbol is missing.
+- `wgetch` does not refresh the window before blocking, unlike upstream; the
+  probe above is the evidence. No program outcome changes because of it.
+- `test_opaque` exits 1 like its reference but with usage text instead of the
+  fallback message, because zcurses' headers are now opaque.
+- No program outcome differs from its reference for library reasons.
+
+## Reproducing (92a8ca5)
+
+Same commands as the earlier audits, with the stage and scratch in a fifth
+directory:
+
+```sh
+# 1. stage
+zig build --prefix <scratch>/stage
+# 2. symbol completeness
+python3 tools/symbol_diff.py --lib <scratch>/stage/lib/libncursesw.6.4.0.dylib \
+    --baseline tools/baseline/libncursesw6-homebrew-macos-arm64.txt --list all
+python3 tools/symbol_diff.py --lib <scratch>/stage/lib/libformw.6.4.0.dylib \
+    --baseline tools/baseline/libformw6-homebrew-macos-arm64.txt --no-stubs --list all
+# (same for menuw and panelw with their baselines)
+# 3. all 85 programs: driver5.py builds, links, runs zcurses and reference
+#    binaries under ptyrun.py with the per-program inputs and timeouts
+python3 driver5.py
+```
