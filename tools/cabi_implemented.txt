@@ -433,3 +433,4 @@ use_window
 wdeleteln
 winsertln
 wunctrl
+ripoffline

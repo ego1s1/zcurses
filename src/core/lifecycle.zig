@@ -48,13 +48,30 @@ pub fn setCurrentScreen(sp: ?*Screen) void {
     current_screen = sp;
 }
 
+/// One queued C ripoffline request. A positive `line` steals from the top of
+/// the screen and a negative one from the bottom; the magnitude is the number
+/// of lines. `hook` receives the one-line window and its minimum y coordinate
+/// when setupScreen applies the entry.
+pub const Ripoff = struct {
+    line: i32 = 0,
+    hook: ?*const fn (win: *Window, miny: c_int) callconv(.c) c_int = null,
+};
+
+/// C N_RIPS: the fixed number of pending ripoffline slots.
+pub const max_ripoffs: usize = 5;
+
 /// C _nc_prescreen: settings that exist before any SCREEN does. filter(),
 /// use_env() and use_tioctl() update them, and setupScreen copies them onto
-/// each new SCREEN.
+/// each new SCREEN. Pending ripoffline requests ride here too: setupScreen
+/// consumes and clears them, as C resets safe_ripoff_sp after
+/// _nc_setupscreen.
 pub const Prescreen = struct {
     filter_mode: bool = false,
     use_env: bool = true,
     use_tioctl: bool = false,
+    /// Pending ripoffline callbacks in registration order.
+    ripoffs: [max_ripoffs]Ripoff = @splat(.{}),
+    ripoff_count: usize = 0,
 };
 
 var prescreen_settings: Prescreen = .{};
@@ -62,6 +79,19 @@ var prescreen_settings: Prescreen = .{};
 /// The process-wide pre-screen settings, as C's _nc_prescreen struct.
 pub fn prescreen() *Prescreen {
     return &prescreen_settings;
+}
+
+/// C ripoffline/_nc_ripoffline: queue a callback for the next setupScreen.
+/// A zero line is accepted and does nothing, and a null hook is stored but
+/// skipped later, matching the C checks. Returns false when every slot is
+/// taken (C ERR).
+pub fn ripoffline(lines: i32, hook: ?*const fn (win: *Window, miny: c_int) callconv(.c) c_int) bool {
+    if (lines == 0) return true;
+    const pre = &prescreen_settings;
+    if (pre.ripoff_count >= max_ripoffs) return false;
+    pre.ripoffs[pre.ripoff_count] = .{ .line = lines, .hook = hook };
+    pre.ripoff_count += 1;
+    return true;
 }
 
 pub const Options = struct {
@@ -98,17 +128,21 @@ pub fn setupScreen(
     const term = try setup.setupTerm(capture.allocator(), io, env, options.term);
     // setupTerm frees every scratch allocation before returning, so the one
     // buffer still live is the compiled entry the Termtype borrows.
-    const entry_bytes = try capture.take();
+    var entry_bytes = try capture.take();
     errdefer if (entry_bytes) |bytes| allocator.free(bytes);
 
     const size = screenSize(&term, options.output_fd);
     const sp = try screen.newterm(allocator, size.lines, size.columns);
+    errdefer screen.delscreen(sp);
 
     sp.filtered = prescreen_settings.filter_mode;
     sp.use_env = prescreen_settings.use_env;
     sp.use_tioctl = prescreen_settings.use_tioctl;
 
     sp.terminfo_bytes = entry_bytes orelse &.{};
+    // The SCREEN owns the entry buffer from here on, so the setup error path
+    // above must stop freeing it.
+    entry_bytes = null;
     sp.termtype = term;
     sp.input_fd = options.input_fd;
     sp.output_fd = options.output_fd;
@@ -116,7 +150,45 @@ pub fn setupScreen(
         saved.original
     else |_|
         null;
+    try applyRipoffs(sp);
     return sp;
+}
+
+/// C _nc_setupscreen's ripoff loop over the merged windows: create one window
+/// per registered line, invoke its hook, and shrink stdscr so application
+/// drawing never covers the stolen rows. The stolen rows stay part of the
+/// physical screen (`sp.lines`), so newscr and curscr keep their full size as
+/// in C; stdscr is the window whose height and origin change. Top lines shift
+/// stdscr down, bottom lines only shorten it. The registry is cleared even
+/// when an entry cannot be placed.
+fn applyRipoffs(sp: *Screen) SetupError!void {
+    const pending = prescreen_settings.ripoff_count;
+    defer prescreen_settings.ripoff_count = 0;
+
+    var top: usize = 0;
+    var bottom: usize = 0;
+    for (prescreen_settings.ripoffs[0..pending]) |entry| {
+        const hook = entry.hook orelse continue;
+        const magnitude: usize = @intCast(if (entry.line < 0) -entry.line else entry.line);
+        if (magnitude == 0) continue;
+        if (magnitude > sp.lines - top - bottom) return error.InvalidDimensions;
+        const y: usize = if (entry.line < 0) sp.lines - bottom - magnitude else top;
+        const win = try sp.newWindow(magnitude, sp.columns, @intCast(y), 0);
+        if (entry.line < 0) {
+            bottom += magnitude;
+        } else {
+            top += magnitude;
+        }
+        _ = hook(win, @intCast(y));
+    }
+    if (top == 0 and bottom == 0) return;
+
+    const stdscr = sp.stdscr orelse return error.InvalidDimensions;
+    const shrunk = try sp.newWindow(sp.lines - top - bottom, sp.columns, @intCast(top), 0);
+    sp.stdscr = shrunk;
+    // stdscr is a leaf owned window just made by newterm, so the registry
+    // accepts its deletion; failing would only leave it for delscreen.
+    sp.delwin(stdscr) catch {};
 }
 
 /// C newterm: the named entry point for building a SCREEN. It leaves the
@@ -601,6 +673,51 @@ test "setupScreen sizes stdscr from the system xterm entry" {
         @intFromPtr(term.names.ptr) + term.names.len <=
             @intFromPtr(sp.terminfo_bytes.ptr) + sp.terminfo_bytes.len,
     );
+}
+
+var rip_hook_calls: usize = 0;
+var rip_hook_args: [2]c_int = @splat(-1);
+
+fn testRipHook(win: *Window, miny: c_int) callconv(.c) c_int {
+    rip_hook_args[rip_hook_calls] = miny;
+    rip_hook_calls += 1;
+    var glyph = line.blankCell();
+    glyph.chars[0] = 'R';
+    win.setCell(0, 0, glyph) catch return -1;
+    return 0;
+}
+
+test "setupScreen applies ripoffline entries and shrinks stdscr" {
+    rip_hook_calls = 0;
+    rip_hook_args = @splat(-1);
+    try testing.expect(ripoffline(1, &testRipHook));
+    try testing.expect(ripoffline(-1, &testRipHook));
+
+    const sp = try setupScreen(testing.allocator, testing.io, xterm_env, .{});
+    defer delscreen(sp);
+
+    // One callback per line, at the top row and then the bottom row.
+    try testing.expectEqual(@as(usize, 2), rip_hook_calls);
+    try testing.expectEqual(@as(c_int, 0), rip_hook_args[0]);
+    try testing.expectEqual(@as(c_int, 23), rip_hook_args[1]);
+
+    // stdscr gives up both lines and moves below the top one.
+    const stdscr = sp.stdscr.?;
+    try testing.expectEqual(@as(usize, 22), stdscr.height());
+    try testing.expectEqual(@as(usize, 80), stdscr.width());
+    try testing.expectEqual(@as(line.NCURSES_SIZE_T, 1), stdscr.begy);
+
+    // Two ripped windows joined the three screen windows.
+    var count: usize = 0;
+    var it = sp.windows;
+    while (it) |w| : (it = w.next) count += 1;
+    try testing.expectEqual(@as(usize, 5), count);
+
+    // The registry is consumed: the next setup is full size again.
+    const second = try setupScreen(testing.allocator, testing.io, xterm_env, .{});
+    defer delscreen(second);
+    try testing.expectEqual(@as(usize, 24), second.stdscr.?.height());
+    try testing.expectEqual(@as(usize, 2), rip_hook_calls);
 }
 
 test "an unknown terminal returns the setup error" {
