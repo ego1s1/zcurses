@@ -69,6 +69,9 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        // The programs and the C ABI shim reach libc through std.c (termios,
+        // ioctl, getenv); Linux only resolves those when the module links it.
+        .link_libc = true,
     });
     mod.addOptions("build_options", build_options);
     mod.addAnonymousImport("caps_table", .{
@@ -83,6 +86,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/cabi.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
 
     const static_lib = b.addLibrary(.{
@@ -99,6 +103,14 @@ pub fn build(b: *std.Build) void {
         .root_module = cabi_mod,
         .version = version,
     });
+    // The self-hosted x86_64 backend does not implement @cVaArg inside
+    // functions using the auto calling convention (ziglang/zig#24692); the
+    // C ABI shim reads varargs through such helpers. LLVM implements it.
+    const x86_64_linux = target.result.cpu.arch == .x86_64 and target.result.os.tag == .linux;
+    if (x86_64_linux) {
+        static_lib.use_llvm = true;
+        dynamic_lib.use_llvm = true;
+    }
     if (target.result.os.tag == .macos) {
         // Match the conventional ncursesw install name so programs link
         // against libncursesw.6.dylib (the symlink installed next to the
@@ -328,6 +340,7 @@ pub fn build(b: *std.Build) void {
     const cabi_tests = b.addTest(.{
         .root_module = cabi_mod,
     });
+    if (x86_64_linux) cabi_tests.use_llvm = true;
     const run_cabi_tests = b.addRunArtifact(cabi_tests);
 
     const harness_tests = b.addTest(.{
