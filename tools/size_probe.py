@@ -3,9 +3,11 @@
 
 The original baseline was the 342 KiB Homebrew libncursesw.6 from Appendix A
 of ZIG-REWRITE-PLAN.md, measured when the library was mostly stubs. Real
-implementations legitimately outgrew it, so the baseline was ratcheted to the
-measured ReleaseSmall size at 420 implemented exports (493944 bytes, macOS
-arm64, main 0abf92a). The probe still fails when the library grows more than
+implementations legitimately outgrew it, so the baseline was ratcheted first
+to the measured ReleaseSmall size at 420 implemented exports (493944 bytes,
+main 0abf92a) and again at full parity (676424 bytes, 578 implemented plus
+capability variables and name tables, macOS arm64, main 0ba3c73). The probe
+still fails when the library grows more than
 10 percent past the ratcheted baseline, unless waived with
 --max-growth-percent and documented in the PR. Run it on the ReleaseSmall
 artifact (`zig build -Doptimize=ReleaseSmall`).
@@ -23,7 +25,7 @@ import argparse
 import pathlib
 import sys
 
-BASELINE_BYTES = 493944  # measured ReleaseSmall at 420 implemented exports, main 0abf92a
+BASELINE_BYTES = 676424  # measured ReleaseSmall at 578 implemented plus cap tables, main 0ba3c73
 DEFAULT_MAX_GROWTH_PERCENT = 10.0
 
 
