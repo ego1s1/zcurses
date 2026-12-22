@@ -305,6 +305,7 @@ fn expectCancelledString(actual: String) !void {
 
 test "golden parse of system xterm entry" {
     const path = "/usr/share/terminfo/78/xterm";
+    std.Io.Dir.cwd().access(testing.io, path, .{}) catch return error.SkipZigTest;
     const bytes = try std.Io.Dir.cwd().readFileAlloc(
         testing.io,
         path,
