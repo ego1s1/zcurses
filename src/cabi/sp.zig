@@ -1,14 +1,17 @@
 //! C ABI shims for the NCURSES_SP_FUNCS family: the `_sp` variants that take
 //! an explicit SCREEN instead of reading the global current screen.
 //!
-//! Every export here carries the screened C signature from include/curses.h.
+//! Every export here carries the screened C signature from the ncurses
+//! headers. The vendored 6.4 include/curses.h does not declare several of
+//! them, so the system ncurses headers (curses.h, term.h and unctrl.h, where
+//! NCURSES_SP_NAME(name) expands to name##_sp) are the ABI contract for those.
 //! The SCREEN pointer is cast to the merged Screen, installed as the current
 //! screen for the duration of the call, and the previous pointer is restored
 //! afterwards; the work itself is the unscreened export from the matching
 //! shim module (cabi/lifecycle.zig, cabi/termstate.zig, cabi/input.zig,
 //! cabi/color.zig, cabi/extcolor.zig, cabi/slk.zig, cabi/windows.zig,
-//! cabi/terminfo.zig, cabi/misc.zig, cabi/misc2.zig, cabi/wide.zig and
-//! cabi/ripoff.zig).
+//! cabi/terminfo.zig, cabi/tinfoquery.zig, cabi/misc.zig, cabi/misc2.zig,
+//! cabi/wide.zig and cabi/ripoff.zig).
 //!
 //! Those unscreened exports are not `pub`, so they are redeclared here as
 //! externs, the same way cabi/termstate.zig borrows endwin and set_term.
@@ -23,11 +26,13 @@ const lifecycle = @import("../core/lifecycle.zig");
 const screen = @import("../core/screen.zig");
 const window = @import("../core/window.zig");
 const cell = @import("../core/cell.zig");
+const termtype = @import("../tinfo/termtype.zig");
 const input = @import("input.zig");
 
 const WINDOW = cabi.WINDOW;
 const SCREEN = cabi.SCREEN;
 const Screen = screen.Screen;
+const TERMINAL = termtype.Termtype;
 
 const MEVENT = input.MEVENT;
 const cchar_t = cell.cchar_t;
@@ -145,6 +150,7 @@ extern fn killchar() c_char;
 extern fn longname() ?[*:0]u8;
 extern fn mvcur(oldrow: c_int, oldcol: c_int, newrow: c_int, newcol: c_int) c_int;
 extern fn napms(ms: c_int) c_int;
+extern fn putp(str: ?[*:0]const u8) c_int;
 extern fn set_escdelay(value: c_int) c_int;
 extern fn term_attrs() cabi.attr_t;
 extern fn termattrs() cabi.chtype;
@@ -158,6 +164,24 @@ extern fn vid_puts(
 ) c_int;
 extern fn vidattr(newmode: cabi.chtype) c_int;
 extern fn vidputs(newmode: cabi.chtype, outc: ?Outc) c_int;
+
+// src/cabi/tinfoquery.zig
+extern fn del_curterm(term: ?*TERMINAL) c_int;
+extern fn is_cbreak() c_int;
+extern fn is_echo() c_int;
+extern fn is_nl() c_int;
+extern fn is_raw() c_int;
+extern fn restartterm(termp: ?[*:0]const u8, filenum: c_int, errret: ?*c_int) c_int;
+extern fn set_curterm(term: ?*TERMINAL) ?*TERMINAL;
+extern fn tgetent(bufp: ?[*]u8, name: ?[*:0]const u8) c_int;
+extern fn tgetflag(id: ?[*:0]const u8) c_int;
+extern fn tgetnum(id: ?[*:0]const u8) c_int;
+extern fn tgetstr(id: ?[*:0]const u8, area: ?*?[*]u8) ?[*:0]u8;
+extern fn tigetflag(capname: ?[*:0]const u8) c_int;
+extern fn tigetnum(capname: ?[*:0]const u8) c_int;
+extern fn tigetstr(capname: ?[*:0]const u8) ?[*:0]u8;
+extern fn tputs(string: ?[*:0]const u8, affcnt: c_int, outc: ?Outc) c_int;
+extern fn unctrl(ch: cabi.chtype) ?[*:0]const u8;
 
 // src/cabi/misc.zig
 extern fn getwin(stream: ?*std.c.FILE) ?*WINDOW;
@@ -848,6 +872,12 @@ export fn napms_sp(sp: ?*SCREEN, ms: c_int) callconv(.c) c_int {
     return napms(ms);
 }
 
+export fn putp_sp(sp: ?*SCREEN, str: ?[*:0]const u8) callconv(.c) c_int {
+    const previous = switchScreen(sp);
+    defer restoreScreen(previous);
+    return putp(str);
+}
+
 export fn set_escdelay_sp(sp: ?*SCREEN, value: c_int) callconv(.c) c_int {
     const previous = switchScreen(sp);
     defer restoreScreen(previous);
@@ -901,8 +931,9 @@ fn spOutcTrampoline(ch: c_int) callconv(.c) c_int {
     return callback(sp_outc_screen, ch);
 }
 
-/// Install the screened callback around one vidputs/vid_puts call and hand
-/// the unscreened implementation a trampoline with the matching signature.
+/// Install the screened callback around one screened-output call (vidputs,
+/// vid_puts or tputs) and hand the unscreened implementation a trampoline with
+/// the matching signature.
 fn withScreenedOutc(sp: ?*SCREEN, outc: ?SPOutc) ?Outc {
     sp_outc = outc;
     sp_outc_screen = sp;
@@ -941,6 +972,130 @@ export fn vidputs_sp(
         sp_outc_screen = saved_screen;
     }
     return vidputs(newmode, withScreenedOutc(sp, outc));
+}
+
+// ---------------------------------------------------------------------------
+// Terminfo queries and output (src/cabi/tinfoquery.zig)
+// ---------------------------------------------------------------------------
+//
+// The screened forms of the terminfo/termcap query entry points. Their
+// prototypes live in the system term.h, curses.h and unctrl.h behind
+// NCURSES_SP_NAME; the vendored 6.4 header does not declare them.
+
+export fn del_curterm_sp(sp: ?*SCREEN, term: ?*TERMINAL) callconv(.c) c_int {
+    const previous = switchScreen(sp);
+    defer restoreScreen(previous);
+    return del_curterm(term);
+}
+
+export fn is_cbreak_sp(sp: ?*SCREEN) callconv(.c) c_int {
+    const previous = switchScreen(sp);
+    defer restoreScreen(previous);
+    return is_cbreak();
+}
+
+export fn is_echo_sp(sp: ?*SCREEN) callconv(.c) c_int {
+    const previous = switchScreen(sp);
+    defer restoreScreen(previous);
+    return is_echo();
+}
+
+export fn is_nl_sp(sp: ?*SCREEN) callconv(.c) c_int {
+    const previous = switchScreen(sp);
+    defer restoreScreen(previous);
+    return is_nl();
+}
+
+export fn is_raw_sp(sp: ?*SCREEN) callconv(.c) c_int {
+    const previous = switchScreen(sp);
+    defer restoreScreen(previous);
+    return is_raw();
+}
+
+export fn restartterm_sp(
+    sp: ?*SCREEN,
+    termp: ?[*:0]const u8,
+    filenum: c_int,
+    errret: ?*c_int,
+) callconv(.c) c_int {
+    const previous = switchScreen(sp);
+    defer restoreScreen(previous);
+    return restartterm(termp, filenum, errret);
+}
+
+export fn set_curterm_sp(sp: ?*SCREEN, term: ?*TERMINAL) callconv(.c) ?*TERMINAL {
+    const previous = switchScreen(sp);
+    defer restoreScreen(previous);
+    return set_curterm(term);
+}
+
+export fn tgetent_sp(sp: ?*SCREEN, bufp: ?[*]u8, name: ?[*:0]const u8) callconv(.c) c_int {
+    const previous = switchScreen(sp);
+    defer restoreScreen(previous);
+    return tgetent(bufp, name);
+}
+
+export fn tgetflag_sp(sp: ?*SCREEN, id: ?[*:0]const u8) callconv(.c) c_int {
+    const previous = switchScreen(sp);
+    defer restoreScreen(previous);
+    return tgetflag(id);
+}
+
+export fn tgetnum_sp(sp: ?*SCREEN, id: ?[*:0]const u8) callconv(.c) c_int {
+    const previous = switchScreen(sp);
+    defer restoreScreen(previous);
+    return tgetnum(id);
+}
+
+export fn tgetstr_sp(
+    sp: ?*SCREEN,
+    id: ?[*:0]const u8,
+    area: ?*?[*]u8,
+) callconv(.c) ?[*:0]u8 {
+    const previous = switchScreen(sp);
+    defer restoreScreen(previous);
+    return tgetstr(id, area);
+}
+
+export fn tigetflag_sp(sp: ?*SCREEN, capname: ?[*:0]const u8) callconv(.c) c_int {
+    const previous = switchScreen(sp);
+    defer restoreScreen(previous);
+    return tigetflag(capname);
+}
+
+export fn tigetnum_sp(sp: ?*SCREEN, capname: ?[*:0]const u8) callconv(.c) c_int {
+    const previous = switchScreen(sp);
+    defer restoreScreen(previous);
+    return tigetnum(capname);
+}
+
+export fn tigetstr_sp(sp: ?*SCREEN, capname: ?[*:0]const u8) callconv(.c) ?[*:0]u8 {
+    const previous = switchScreen(sp);
+    defer restoreScreen(previous);
+    return tigetstr(capname);
+}
+
+export fn tputs_sp(
+    sp: ?*SCREEN,
+    string: ?[*:0]const u8,
+    affcnt: c_int,
+    outc: ?SPOutc,
+) callconv(.c) c_int {
+    const previous = switchScreen(sp);
+    defer restoreScreen(previous);
+    const saved_callback = sp_outc;
+    const saved_screen = sp_outc_screen;
+    defer {
+        sp_outc = saved_callback;
+        sp_outc_screen = saved_screen;
+    }
+    return tputs(string, affcnt, withScreenedOutc(sp, outc));
+}
+
+export fn unctrl_sp(sp: ?*SCREEN, ch: cabi.chtype) callconv(.c) ?[*:0]const u8 {
+    const previous = switchScreen(sp);
+    defer restoreScreen(previous);
+    return unctrl(ch);
 }
 
 // ---------------------------------------------------------------------------

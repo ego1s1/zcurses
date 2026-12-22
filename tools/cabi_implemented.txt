@@ -463,6 +463,7 @@ curs_set_sp
 def_prog_mode_sp
 def_shell_mode_sp
 define_key_sp
+del_curterm_sp
 delay_output_sp
 doupdate_sp
 echo_sp
@@ -491,6 +492,10 @@ init_extended_color_sp
 init_extended_pair_sp
 init_pair_sp
 intrflush_sp
+is_cbreak_sp
+is_echo_sp
+is_nl_sp
+is_raw_sp
 is_term_resized_sp
 isendwin_sp
 key_defined_sp
@@ -516,6 +521,7 @@ nonl_sp
 noqiflush_sp
 noraw_sp
 pair_content_sp
+putp_sp
 qiflush_sp
 raw_sp
 reset_color_pairs_sp
@@ -524,11 +530,13 @@ reset_shell_mode_sp
 resetty_sp
 resize_term_sp
 resizeterm_sp
+restartterm_sp
 ripoffline_sp
 savetty_sp
 scr_init_sp
 scr_restore_sp
 scr_set_sp
+set_curterm_sp
 set_escdelay_sp
 set_tabsize_sp
 slk_attr_set_sp
@@ -549,7 +557,16 @@ start_color_sp
 term_attrs_sp
 termattrs_sp
 termname_sp
+tgetent_sp
+tgetflag_sp
+tgetnum_sp
+tgetstr_sp
+tigetflag_sp
+tigetnum_sp
+tigetstr_sp
+tputs_sp
 typeahead_sp
+unctrl_sp
 unget_wch_sp
 ungetch_sp
 ungetmouse_sp
