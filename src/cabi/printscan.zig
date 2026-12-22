@@ -1,20 +1,17 @@
 //! C ABI shims for the printw and scanw families.
 //!
 //! Every export carries the full C signature from include/curses.h. Printing
-//! formats through the printf subset below into an allocated buffer, then
-//! delegates to the merged addstr path (src/base/addch.zig `waddnstr`) over
-//! the current SCREEN's stdscr or the caller's WINDOW (src/core/lifecycle.zig,
-//! src/core/window.zig). Scanning reads one line through `wgetnstr`,
-//! the merged getch line editor exported by cabi/input.zig, declared here as
-//! an extern C symbol so both shims share one input context, then parses it
-//! with the sscanf subset below.
-//!
-//! printf subset: literal text, `%%`, and `%s`, `%d`, `%i`, `%u`, `%x`, `%X`,
-//! `%c` with the `-`, `+`, space, `#` and `0` flags, a field width, an optional
-//! precision and the `l`/`h` length modifiers (integer values are read as
-//! `long`/`int`). Width and precision clamp at 4096. An incomplete or
-//! unsupported directive emits the rest of the format literally and stops
-//! reading arguments, so a later directive can never consume the wrong one.
+//! formats the whole directive through the C library's `vsnprintf` into an
+//! allocated buffer, then delegates to the merged addstr path
+//! (src/base/addch.zig `waddnstr`) over the current SCREEN's stdscr or the
+//! caller's WINDOW (src/core/lifecycle.zig, src/core/window.zig). This is the
+//! same strategy ncurses uses, so every C conversion, flag, star width or
+//! precision, and length modifier behaves exactly as in C printf: a `*` width
+//! or precision consumes an `int` argument before the value, a negative star
+//! width left-justifies, and a negative star precision is treated as omitted.
+//! Scanning reads one line through `wgetnstr`, the merged getch line editor
+//! exported by cabi/input.zig, declared here as an extern C symbol so both
+//! shims share one input context, then parses it with the sscanf subset below.
 //!
 //! sscanf subset: whitespace runs, literal characters, `%%` and the `s`, `d`,
 //! `i`, `u`, `x`, `c` conversions with an optional `*` suppression and a field
@@ -24,6 +21,7 @@
 //! wrapping.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const cabi = @import("../cabi.zig");
 const addch = @import("../base/addch.zig");
 const ops = @import("../base/ops.zig");
@@ -83,217 +81,50 @@ fn digitValue(c: u8) ?u8 {
     };
 }
 
-fn appendRepeat(out: *std.ArrayList(u8), byte: u8, count: usize) !void {
-    var chunk: [64]u8 = @splat(byte);
-    var remaining = count;
-    while (remaining > 0) {
-        const size = @min(remaining, chunk.len);
-        try out.appendSlice(allocator, chunk[0..size]);
-        remaining -= size;
-    }
-}
-
 // ---------------------------------------------------------------------------
-// printf subset
+// printf
 // ---------------------------------------------------------------------------
 
-const PrintSpec = struct {
-    minus: bool = false,
-    plus: bool = false,
-    space: bool = false,
-    hash: bool = false,
-    zero: bool = false,
-    width: usize = 0,
-    precision: ?usize = null,
-    long: bool = false,
-    conversion: u8 = 0,
-    /// Bytes consumed from the '%' through the conversion character.
-    consumed: usize = 0,
-};
+const VaList = std.builtin.VaList;
 
-/// Parse one directive starting at `input[0] == '%'`, or null when it is
-/// incomplete or outside the subset.
-fn parsePrintSpec(input: []const u8) ?PrintSpec {
-    var spec: PrintSpec = .{};
-    var i: usize = 1;
-    while (i < input.len) : (i += 1) {
-        switch (input[i]) {
-            '-' => spec.minus = true,
-            '+' => spec.plus = true,
-            ' ' => spec.space = true,
-            '#' => spec.hash = true,
-            '0' => {
-                if (spec.width == 0 and spec.precision == null) spec.zero = true;
-            },
-            '1'...'9' => {
-                var value: usize = 0;
-                while (i < input.len and isDigit(input[i])) : (i += 1) {
-                    value = @min(value * 10 + (input[i] - '0'), max_field);
-                }
-                spec.width = value;
-                i -= 1;
-            },
-            '.' => {
-                i += 1;
-                var value: usize = 0;
-                while (i < input.len and isDigit(input[i])) : (i += 1) {
-                    value = @min(value * 10 + (input[i] - '0'), max_field);
-                }
-                spec.precision = value;
-                i -= 1;
-            },
-            'l' => spec.long = true,
-            'h' => spec.long = false,
-            's', 'd', 'i', 'u', 'x', 'X', 'c', '%' => {
-                spec.conversion = input[i];
-                spec.consumed = i + 1;
-                return spec;
-            },
-            else => return null,
-        }
-    }
-    return null;
-}
+/// C's va_list parameter type. On x86_64 SysV va_list is an array of one
+/// struct, so a C function parameter receives a pointer to it; everywhere else
+/// Zig's VaList already matches the C parameter type and is passed by value.
+const va_list_arg_is_pointer = builtin.cpu.arch == .x86_64 and
+    builtin.os.tag != .windows and builtin.os.tag != .uefi;
+const VaListArg = if (va_list_arg_is_pointer) *VaList else VaList;
 
-fn appendNumber(
-    out: *std.ArrayList(u8),
-    spec: PrintSpec,
-    magnitude: u64,
-    negative: bool,
-    base: u8,
-    upper: bool,
-) !void {
-    var digits: [64]u8 = undefined;
-    var len: usize = 0;
-    var value = magnitude;
-    while (value != 0) {
-        const digit: u8 = @intCast(value % base);
-        const letter: u8 = if (upper) 'A' else 'a';
-        digits[len] = if (digit < 10) '0' + digit else letter + digit - 10;
-        len += 1;
-        value /= base;
-    }
-    if (len == 0) {
-        digits[0] = '0';
-        len = 1;
-    }
-    if (spec.precision) |precision| {
-        if (precision == 0 and magnitude == 0) len = 0;
-    }
-    const precision_zeros: usize = if (spec.precision) |precision|
-        (if (precision > len) precision - len else 0)
-    else
-        0;
+extern "c" fn vsnprintf(str: [*]u8, size: usize, format: [*:0]const u8, ap: VaListArg) c_int;
 
-    var prefix: []const u8 = "";
-    if (spec.hash) {
-        switch (base) {
-            8 => if (len == 0 or digits[len - 1] != '0') {
-                prefix = "0";
-            },
-            16 => if (magnitude != 0) {
-                prefix = if (upper) "0X" else "0x";
-            },
-            else => {},
-        }
-    }
-    const sign: []const u8 = if (negative)
-        "-"
-    else if (spec.plus)
-        "+"
-    else if (spec.space)
-        " "
-    else
-        "";
-
-    const body = sign.len + prefix.len + precision_zeros + len;
-    const pad: usize = if (spec.width > body) spec.width - body else 0;
-    const zero_pad = spec.zero and !spec.minus and spec.precision == null;
-
-    if (!zero_pad and !spec.minus) try appendRepeat(out, ' ', pad);
-    try out.appendSlice(allocator, sign);
-    try out.appendSlice(allocator, prefix);
-    if (zero_pad) try appendRepeat(out, '0', pad);
-    try appendRepeat(out, '0', precision_zeros);
-    var k = len;
-    while (k > 0) {
-        k -= 1;
-        try out.append(allocator, digits[k]);
-    }
-    if (spec.minus) try appendRepeat(out, ' ', pad);
-}
-
-fn appendString(out: *std.ArrayList(u8), spec: PrintSpec, text: []const u8) !void {
-    var value = text;
-    if (spec.precision) |precision| value = value[0..@min(precision, value.len)];
-    const pad: usize = if (spec.width > value.len) spec.width - value.len else 0;
-    // The zero flag applies to numbers only; C pads strings with spaces.
-    if (!spec.minus) try appendRepeat(out, ' ', pad);
-    try out.appendSlice(allocator, value);
-    if (spec.minus) try appendRepeat(out, ' ', pad);
-}
-
-fn appendChar(out: *std.ArrayList(u8), spec: PrintSpec, byte: u8) !void {
-    const pad: usize = if (spec.width > 1) spec.width - 1 else 0;
-    if (!spec.minus) try appendRepeat(out, ' ', pad);
-    try out.append(allocator, byte);
-    if (spec.minus) try appendRepeat(out, ' ', pad);
-}
-
-/// Format `format` with the arguments in `ap` into `out`.
+/// Format `format` with the arguments in `ap` into `out` through the C
+/// library's vsnprintf, so the full C printf language (star width and
+/// precision, flags, length modifiers, floating point, %p) is available.
 fn formatInto(
     out: *std.ArrayList(u8),
-    format: []const u8,
-    ap: *std.builtin.VaList,
+    format: [*:0]const u8,
+    ap: *VaList,
 ) error{OutOfMemory}!void {
-    var i: usize = 0;
-    while (i < format.len) {
-        if (format[i] != '%') {
-            try out.append(allocator, format[i]);
-            i += 1;
-            continue;
-        }
-        const spec = parsePrintSpec(format[i..]) orelse {
-            // Incomplete or unsupported: emit the rest literally, read nothing.
-            try out.appendSlice(allocator, format[i..]);
-            return;
-        };
-        i += spec.consumed;
-        switch (spec.conversion) {
-            '%' => try out.append(allocator, '%'),
-            's' => {
-                const arg = @cVaArg(ap, ?[*:0]const u8);
-                try appendString(out, spec, if (arg) |text| std.mem.span(text) else "(null)");
-            },
-            'c' => {
-                const value = @cVaArg(ap, c_int);
-                try appendChar(out, spec, @truncate(@as(u32, @bitCast(value))));
-            },
-            'd', 'i' => {
-                const value: i64 = if (spec.long)
-                    @cVaArg(ap, c_long)
-                else
-                    @cVaArg(ap, c_int);
-                const magnitude: u64 = if (value < 0)
-                    0 -% @as(u64, @bitCast(value))
-                else
-                    @intCast(value);
-                try appendNumber(out, spec, magnitude, value < 0, 10, false);
-            },
-            'u', 'x', 'X' => {
-                const value: u64 = if (spec.long)
-                    @cVaArg(ap, c_ulong)
-                else
-                    @cVaArg(ap, c_uint);
-                try appendNumber(out, spec, value, false, if (spec.conversion == 'u') 10 else 16, spec.conversion == 'X');
-            },
-            else => unreachable,
-        }
+    // vsnprintf consumes the va_list it receives, so each call works on its
+    // own copy of the pristine list (the va_copy the C standard requires).
+    const pristine = ap.*;
+    var stack: [256]u8 = undefined;
+    var probe = pristine;
+    const needed = vsnprintf(&stack, stack.len, format, if (va_list_arg_is_pointer) &probe else probe);
+    if (needed < 0) return; // C printf reports an encoding error the same way
+    const len: usize = @intCast(needed);
+    if (len < stack.len) {
+        try out.appendSlice(allocator, stack[0..len]);
+        return;
     }
+    const buffer = try allocator.alloc(u8, len + 1);
+    defer allocator.free(buffer);
+    var real = pristine;
+    _ = vsnprintf(buffer.ptr, buffer.len, format, if (va_list_arg_is_pointer) &real else real);
+    try out.appendSlice(allocator, buffer[0..len]);
 }
 
 /// Format into the window at the cursor through the merged addstr path.
-fn printToWindow(win: *Window, format: []const u8, ap: *std.builtin.VaList) c_int {
+fn printToWindow(win: *Window, format: [*:0]const u8, ap: *std.builtin.VaList) c_int {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     formatInto(&out, format, ap) catch return ERR;
@@ -479,7 +310,7 @@ export fn wprintw(win_handle: ?*WINDOW, format: ?[*:0]const u8, ...) callconv(.c
     var ap = @cVaStart();
     defer @cVaEnd(&ap);
     const win = windowFrom(win_handle) orelse return ERR;
-    const fmt = span(format) orelse return ERR;
+    const fmt = format orelse return ERR;
     return printToWindow(win, fmt, &ap);
 }
 
@@ -487,7 +318,7 @@ export fn printw(format: ?[*:0]const u8, ...) callconv(.c) c_int {
     var ap = @cVaStart();
     defer @cVaEnd(&ap);
     const win = stdscrWindow() orelse return ERR;
-    const fmt = span(format) orelse return ERR;
+    const fmt = format orelse return ERR;
     return printToWindow(win, fmt, &ap);
 }
 
@@ -501,7 +332,7 @@ export fn mvwprintw(
     var ap = @cVaStart();
     defer @cVaEnd(&ap);
     const win = windowFrom(win_handle) orelse return ERR;
-    const fmt = span(format) orelse return ERR;
+    const fmt = format orelse return ERR;
     ops.wmove(win, y, x) catch return ERR;
     return printToWindow(win, fmt, &ap);
 }
@@ -510,7 +341,7 @@ export fn mvprintw(y: c_int, x: c_int, format: ?[*:0]const u8, ...) callconv(.c)
     var ap = @cVaStart();
     defer @cVaEnd(&ap);
     const win = stdscrWindow() orelse return ERR;
-    const fmt = span(format) orelse return ERR;
+    const fmt = format orelse return ERR;
     ops.wmove(win, y, x) catch return ERR;
     return printToWindow(win, fmt, &ap);
 }
@@ -522,7 +353,7 @@ export fn vw_printw(
 ) callconv(.c) c_int {
     var ap = ap_in;
     const win = windowFrom(win_handle) orelse return ERR;
-    const fmt = span(format) orelse return ERR;
+    const fmt = format orelse return ERR;
     return printToWindow(win, fmt, &ap);
 }
 
@@ -607,7 +438,7 @@ const testing = std.testing;
 fn testFormat(out: *std.ArrayList(u8), format: [*:0]const u8, ...) callconv(.c) c_int {
     var ap = @cVaStart();
     defer @cVaEnd(&ap);
-    formatInto(out, std.mem.span(format), &ap) catch return -1;
+    formatInto(out, format, &ap) catch return -1;
     return 0;
 }
 
@@ -626,7 +457,7 @@ fn expectFormat(expected: []const u8, format: [:0]const u8, args: anytype) !void
     try testing.expectEqualStrings(expected, out.items);
 }
 
-test "printf subset formats integers and strings" {
+test "printf formats integers and strings" {
     try expectFormat("42", "%d", .{@as(c_int, 42)});
     try expectFormat("-42", "%d", .{@as(c_int, -42)});
     try expectFormat("  42", "%4d", .{@as(c_int, 42)});
@@ -647,15 +478,58 @@ test "printf subset formats integers and strings" {
     try expectFormat("  Z", "%3c", .{@as(c_int, 'Z')});
     try expectFormat("100%", "100%%", .{});
     try expectFormat("v=7 s=x", "v=%d s=%s", .{ @as(c_int, 7), @as([*:0]const u8, "x") });
-    // The l modifier reads a long argument.
-    try expectFormat("1234567890123", "%ld", .{@as(c_long, 1234567890123)});
 }
 
-test "unsupported printf directives stop argument reads" {
-    // %f is outside the subset: the rest is literal and no argument is read.
-    try expectFormat("1.%f", "1.%f", .{});
-    // A trailing '%' is literal.
-    try expectFormat("abc%", "abc%", .{});
+// Expected strings below were produced by running the same format and
+// arguments through C snprintf ("[n] |...|" lines) on this platform.
+test "printf star width and precision match C snprintf" {
+    // %*s / %-*s / negative star width left-justifies.
+    try expectFormat("   hi", "%*s", .{ @as(c_int, 5), @as([*:0]const u8, "hi") });
+    try expectFormat("hi   ", "%-*s", .{ @as(c_int, 5), @as([*:0]const u8, "hi") });
+    try expectFormat("hi   ", "%*s", .{ @as(c_int, -5), @as([*:0]const u8, "hi") });
+    // %.*s / negative star precision is treated as omitted.
+    try expectFormat("he", "%.*s", .{ @as(c_int, 2), @as([*:0]const u8, "hello") });
+    try expectFormat("hello", "%.*s", .{ @as(c_int, -1), @as([*:0]const u8, "hello") });
+    // Star width and precision together, with and without the minus flag.
+    try expectFormat("     hel", "%*.*s", .{ @as(c_int, 8), @as(c_int, 3), @as([*:0]const u8, "hello") });
+    try expectFormat("hel     ", "%-*.*s", .{ @as(c_int, 8), @as(c_int, 3), @as([*:0]const u8, "hello") });
+    try expectFormat("hel     ", "%*.*s", .{ @as(c_int, -8), @as(c_int, 3), @as([*:0]const u8, "hello") });
+    // Zero padding from star width; a negative width drops the zero flag.
+    try expectFormat("00042", "%0*d", .{ @as(c_int, 5), @as(c_int, 42) });
+    try expectFormat("42   ", "%0*d", .{ @as(c_int, -5), @as(c_int, 42) });
+    try expectFormat("    42", "%*d", .{ @as(c_int, 6), @as(c_int, 42) });
+    try expectFormat("   042", "%*.*d", .{ @as(c_int, 6), @as(c_int, 3), @as(c_int, 42) });
+    try expectFormat("      ", "%*.*d", .{ @as(c_int, 6), @as(c_int, 0), @as(c_int, 0) });
+    try expectFormat("    2a", "%*x", .{ @as(c_int, 6), @as(c_uint, 42) });
+    try expectFormat("  Z", "%*c", .{ @as(c_int, 3), @as(c_int, 'Z') });
+    try expectFormat("Z  ", "%-*c", .{ @as(c_int, 3), @as(c_int, 'Z') });
+    // Mixed directives consume their star arguments in order.
+    try expectFormat("  ab|0007|wx    |", "%*s|%0*d|%-*.*s|", .{
+        @as(c_int, 4),              @as([*:0]const u8, "ab"),
+        @as(c_int, 4),              @as(c_int, 7),
+        @as(c_int, 6),              @as(c_int, 2),
+        @as([*:0]const u8, "wxyz"),
+    });
+}
+
+test "printf length modifiers select the argument width" {
+    try expectFormat("44", "%hhd", .{@as(c_int, 300)});
+    try expectFormat("4464", "%hd", .{@as(c_int, 70000)});
+    try expectFormat("1234567890123", "%ld", .{@as(c_long, 1234567890123)});
+    try expectFormat("-1234567890123", "%lld", .{@as(c_longlong, -1234567890123)});
+    try expectFormat("42", "%zu", .{@as(usize, 42)});
+    try expectFormat("-42", "%zd", .{@as(isize, -42)});
+    try expectFormat("-7", "%td", .{@as(isize, -7)});
+    try expectFormat("9000000000", "%jd", .{@as(i64, 9000000000)});
+}
+
+test "printf floating point and octal conversions" {
+    try expectFormat(" 1.500", "%6.03f", .{@as(f64, 1.5)});
+    try expectFormat("0.0001", "%g", .{@as(f64, 0.0001)});
+    try expectFormat("3.14", "%.2f", .{@as(f64, 3.14159)});
+    try expectFormat("1.234500e+03", "%e", .{@as(f64, 1234.5)});
+    try expectFormat("52", "%o", .{@as(c_uint, 42)});
+    try expectFormat("052", "%#o", .{@as(c_uint, 42)});
 }
 
 test "sscanf subset converts and counts assignments" {
@@ -690,6 +564,8 @@ test "sscanf subset converts and counts assignments" {
     // Suppression consumes without assigning.
     try testing.expectEqual(@as(c_int, 1), testSscanf("a 5", "%*c %d", &number));
     try testing.expectEqual(@as(c_int, 5), number);
+    try testing.expectEqual(@as(c_int, 1), testSscanf("11 22", "%*d %d", &number));
+    try testing.expectEqual(@as(c_int, 22), number);
 
     // Exhausted input stops the count.
     try testing.expectEqual(@as(c_int, 1), testSscanf("7", "%d %d", &number, &number));
