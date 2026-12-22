@@ -17,3 +17,4 @@ cabi/misc2.zig
 cabi/ripoff.zig
 cabi/sp.zig
 cabi/tinfoquery.zig
+cabi/internal.zig
