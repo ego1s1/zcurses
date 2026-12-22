@@ -21,9 +21,8 @@
 //!   timed wgetch wait sees wtimeout/nodelay but not halfdelay.
 //! - The FIFO stores bytes, so ungetch and ungetmouse accept only byte codes
 //!   and cannot push back KEY_* values (KEY_MOUSE included).
-//! - keypad does not send the terminal's smkx/rmkx strings, mousemask does
-//!   not send the mouse enable sequence, and wgetch does not refresh the
-//!   window before a blocking read.
+//! - keypad does not send the terminal's smkx/rmkx strings and mousemask does
+//!   not send the mouse enable sequence.
 //! - keypad is one flag for the process: the merged WINDOW has no
 //!   _use_keypad field, so it cannot be tracked per window.
 //! - wenclose has no pad row offset: the merged WINDOW carries no _yoffset.
@@ -41,6 +40,7 @@ const mouse = @import("../input/mouse.zig");
 const options = @import("../input/options.zig");
 const termtype = @import("../tinfo/termtype.zig");
 const tries = @import("../input/tries.zig");
+const windows = @import("windows.zig");
 
 const WINDOW = cabi.WINDOW;
 const Screen = screen.Screen;
@@ -197,6 +197,13 @@ fn ensureMouse(sp: *Screen) *MouseState {
     unreachable;
 }
 
+/// C recur_wrefresh target for wgetch: the window itself is the context. It
+/// only writes output, so a refresh can never recurse into an input read.
+fn refreshWindow(ctx: *anyopaque) void {
+    const win: *Window = @ptrCast(@alignCast(ctx));
+    windows.refreshBeforeInput(win);
+}
+
 /// Assemble the merged Input for one read. Echo is left to the merged
 /// finish() check of SCREEN._echo, except for pads, which C never echoes.
 fn inputFor(sp: *Screen, win: *Window) Input {
@@ -207,6 +214,7 @@ fn inputFor(sp: *Screen, win: *Window) Input {
         .source = fd_source.source(),
         .window = win,
         .halfdelay = halfdelay_state,
+        .refresh = getch_core.Refresh{ .ctx = win, .refreshFn = refreshWindow },
         .echo = if (is_pad) null else EchoSink{ .ctx = sp, .writeFn = echoByte },
         .keypad = keypad_state,
         .trie = if (trie_state) |*trie| trie else null,
@@ -500,4 +508,69 @@ test "getstrLimit reserves the NUL byte and caps long requests" {
     try std.testing.expectEqual(@as(usize, 4), getstrLimit(4));
     try std.testing.expectEqual(@as(usize, 0), getstrLimit(0));
     try std.testing.expectEqual(@as(usize, 2047), getstrLimit(100000));
+}
+
+/// Records whether the pre-read refresh had already run when the byte source
+/// was read: wnoutrefresh consumes a window's changed ranges, so a refreshed
+/// window is no longer touched.
+const RefreshOrderProbe = struct {
+    win: *Window,
+    refreshed_before_read: bool = false,
+
+    fn readFn(ctx: *anyopaque) getch_core.ReadError!?u8 {
+        const self: *RefreshOrderProbe = @ptrCast(@alignCast(ctx));
+        self.refreshed_before_read = !self.win.isTouched();
+        return 'x';
+    }
+
+    fn source(self: *RefreshOrderProbe) getch_core.ByteSource {
+        return .{ .ctx = self, .readByteFn = readFn };
+    }
+};
+
+test "wgetch refreshes a touched window before reading and skips untouched and pad windows" {
+    const sp = try screen.newterm(std.testing.allocator, 24, 80);
+    defer screen.delscreen(sp);
+    const previous = lifecycle.currentScreen();
+    lifecycle.setCurrentScreen(sp);
+    defer lifecycle.setCurrentScreen(previous);
+    const stdscr = sp.stdscr.?;
+    const newscr = sp.newscr.?;
+    sp.raw = true;
+    fifo_state.clear();
+
+    // A touched row is merged into newscr before the byte source is read.
+    var glyph = try stdscr.getCell(0, 0);
+    glyph.chars[0] = 'T';
+    try stdscr.setCell(0, 0, glyph);
+    try stdscr.touchLine(0, 1);
+    var probe = RefreshOrderProbe{ .win = stdscr };
+    var input = inputFor(sp, stdscr);
+    input.echo = null;
+    input.source = probe.source();
+    try std.testing.expectEqual(@as(i32, 'x'), try getch_core.wgetch(&input));
+    try std.testing.expect(probe.refreshed_before_read);
+    try std.testing.expect((try newscr.getCell(0, 0)).chars[0] == 'T');
+
+    // An untouched window is not merged, so its new text never reaches newscr.
+    var second = try stdscr.getCell(0, 1);
+    second.chars[0] = 'U';
+    try stdscr.setCell(0, 1, second);
+    var quiet = RefreshOrderProbe{ .win = stdscr };
+    var quiet_input = inputFor(sp, stdscr);
+    quiet_input.echo = null;
+    quiet_input.source = quiet.source();
+    try std.testing.expectEqual(@as(i32, 'x'), try getch_core.wgetch(&quiet_input));
+    try std.testing.expect((try newscr.getCell(0, 1)).chars[0] != 'U');
+
+    // A pad is never refreshed by wgetch, even when it is touched.
+    const pad = try window.create(std.testing.allocator, 2, 10, 0, 0, window.ISPAD);
+    defer window.destroy(pad, std.testing.allocator);
+    pad.touch();
+    var pad_probe = RefreshOrderProbe{ .win = pad };
+    var pad_input = inputFor(sp, pad);
+    pad_input.source = pad_probe.source();
+    try std.testing.expectEqual(@as(i32, 'x'), try getch_core.wgetch(&pad_input));
+    try std.testing.expect(!pad_probe.refreshed_before_read);
+    try std.testing.expect(pad.isTouched());
 }
