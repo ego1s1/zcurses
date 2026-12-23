@@ -4,9 +4,9 @@
 //! m_format.c).
 //!
 //! Scope of this slice: ASCII text widths (one column per byte, no wcwidth),
-//! attribute, hook and user-pointer storage with accessors (drawing does not
-//! apply attributes yet), no mouse handling, and posting directly into a
-//! caller window instead of C's pad/subpad stack.
+//! attribute, hook and user-pointer storage with accessors (posting paints the
+//! fore, back and grey attributes per C's _nc_Post_Item), no mouse handling,
+//! and posting directly into a caller window instead of C's pad/subpad stack.
 //! setMenuFormat and setMenuSpacing are ported and feed both posting and
 //! scaleMenu; setMenuMark replaces the mark with an owned copy and
 //! recalculates the geometry.
@@ -1005,11 +1005,15 @@ pub fn setMenuPattern(menu: *Menu, pattern: []const u8) Error!void {
 // ---------------------------------------------------------------------------
 
 /// Clear the menu's rectangle in a window, widening each row's dirty range.
-fn clearRegion(menu: *const Menu, win: *window.Window) void {
+/// C does this with werase under a background set to the menu attributes;
+/// `attrs` is what every cleared cell carries (menu.back while drawing,
+/// A_NORMAL when unposting).
+fn clearRegion(menu: *const Menu, win: *window.Window, attrs: attr.chtype) void {
     if (menu.height <= 0 or menu.width <= 0) return;
     const rows = @min(win.height(), @as(usize, @intCast(menu.height)));
     const cols = @min(win.width(), @as(usize, @intCast(menu.width)));
-    const blank = line.blankCell();
+    var blank = line.blankCell();
+    blank.attr = attrs & attr.A_ATTRIBUTES;
     for (0..rows) |y| {
         const row = &win.line[y];
         for (0..cols) |x| row.text[x] = blank;
@@ -1017,9 +1021,20 @@ fn clearRegion(menu: *const Menu, win: *window.Window) void {
     }
 }
 
+/// Add one byte carrying `attrs`, ignoring add errors like C, which discards
+/// the return of waddch and waddnstr.
+fn addAttrCh(win: *window.Window, ch: u8, attrs: attr.chtype) void {
+    addch.waddch(win, @as(attr.chtype, ch) | (attrs & attr.A_ATTRIBUTES)) catch {};
+}
+
+/// Add a byte string carrying `attrs`.
+fn addAttrStr(win: *window.Window, text: []const u8, attrs: attr.chtype) void {
+    for (text) |ch| addAttrCh(win, ch, attrs);
+}
+
 /// C _nc_Post_Item: draw the mark, the padded name and the optional
-/// description at the window cursor. Add errors are ignored like C, which
-/// discards the return of waddch and waddnstr.
+/// description at the window cursor, with the selection (fore), non-selection
+/// (back) and inactive (grey) attributes applied as C does.
 fn postItem(menu: *const Menu, item: *Item, win: *window.Window) void {
     const item_y: i32 = win.cury;
     const item_x: i32 = win.curx;
@@ -1027,17 +1042,37 @@ fn postItem(menu: *const Menu, item: *Item, win: *window.Window) void {
     const marklen: i32 = @intCast(menu.mark.len);
 
     const is_current = if (menu.curitem) |cur| cur == item else false;
+    const selectable = item.opt & O_SELECTABLE != 0;
+
+    // The marker area uses the background attribute. In a multi-valued menu
+    // a selected marker that is not the current one uses fore too, as C does
+    // with wattron: the marker keeps the background bits and gains fore.
     if (item.value or is_current) {
-        if (marklen > 0) addch.waddstr(win, menu.mark) catch {};
+        if (marklen > 0) {
+            const mark_attrs = if (menu.opt & O_ONEVALUE == 0 and item.value and !is_current)
+                menu.back | menu.fore
+            else
+                menu.back;
+            addAttrStr(win, menu.mark, mark_attrs);
+        }
     } else {
         var i: i32 = marklen;
-        while (i > 0) : (i -= 1) addch.waddch(win, ' ') catch {};
+        while (i > 0) : (i -= 1) addAttrCh(win, ' ', menu.back);
     }
     count += marklen;
 
-    addch.waddnstr(win, item.name, -1) catch {};
+    // Inactive items are grey, the current or selected ones fore, the rest
+    // back. The name padding and the description share the attribute.
+    const text_attrs = if (!selectable)
+        menu.grey
+    else if (item.value or is_current)
+        menu.fore
+    else
+        menu.back;
+
+    addAttrStr(win, item.name, text_attrs);
     var pad = @as(i32, menu.namelen) - @as(i32, textWidth(item.name));
-    while (pad > 0) : (pad -= 1) addch.waddch(win, ' ') catch {};
+    while (pad > 0) : (pad -= 1) addAttrCh(win, ' ', text_attrs);
     count += menu.namelen;
 
     if (menu.opt & O_SHOWDESC != 0 and menu.desclen > 0) {
@@ -1047,20 +1082,21 @@ fn postItem(menu: *const Menu, item: *Item, win: *window.Window) void {
         var i: i32 = 0;
         while (i < menu.spc_desc) : (i += 1) {
             if (i == middle) {
-                addch.waddch(win, menu.pad) catch {};
+                addAttrCh(win, menu.pad, text_attrs);
                 sep_y = win.cury;
                 sep_x = win.curx;
             } else {
-                addch.waddch(win, ' ') catch {};
+                addAttrCh(win, ' ', text_attrs);
             }
         }
-        if (item.description.len != 0) addch.waddnstr(win, item.description, -1) catch {};
+        addAttrStr(win, item.description, text_attrs);
         var rest = @as(i32, menu.desclen) - @as(i32, textWidth(item.description));
-        while (rest > 0) : (rest -= 1) addch.waddch(win, ' ') catch {};
+        while (rest > 0) : (rest -= 1) addAttrCh(win, ' ', text_attrs);
         count += menu.desclen + menu.spc_desc;
 
         // With multiple spacing rows, blank the gap below the item and repeat
-        // the description separator pad under it.
+        // the description separator pad under it, both with the background
+        // attribute (C switches from grey/fore to back here).
         if (menu.spc_rows > 1) {
             const save_y = win.cury;
             const save_x = win.curx;
@@ -1070,11 +1106,11 @@ fn postItem(menu: *const Menu, item: *Item, win: *window.Window) void {
                 if (item_y + j < win_height) {
                     ops.wmove(win, item_y + j, item_x) catch {};
                     var k: i32 = 0;
-                    while (k < count) : (k += 1) addch.waddch(win, ' ') catch {};
+                    while (k < count) : (k += 1) addAttrCh(win, ' ', menu.back);
                 }
                 if (sep_y >= 0 and sep_x > 0 and sep_y + j < win_height) {
                     ops.wmove(win, sep_y + j, sep_x - 1) catch {};
-                    addch.waddch(win, menu.pad) catch {};
+                    addAttrCh(win, menu.pad, menu.back);
                 }
             }
             ops.wmove(win, save_y, save_x) catch {};
@@ -1086,7 +1122,8 @@ fn postItem(menu: *const Menu, item: *Item, win: *window.Window) void {
 fn drawMenu(menu: *Menu) void {
     const win = menu.win orelse return;
     if (menu.items.len == 0) return;
-    clearRegion(menu, win);
+    // C sets the window background to menu->back before werase.
+    clearRegion(menu, win, menu.back);
 
     var item: ?*Item = menu.items[0];
     const lastvert: ?*Item = if (menu.opt & O_NONCYCLIC != 0) null else item;
@@ -1109,7 +1146,7 @@ fn drawMenu(menu: *Menu) void {
                 while (j < menu.spc_rows) : (j += 1) {
                     ops.wmove(win, cy + j, cx) catch {};
                     var i: i32 = 0;
-                    while (i < menu.spc_cols) : (i += 1) addch.waddch(win, ' ') catch {};
+                    while (i < menu.spc_cols) : (i += 1) addAttrCh(win, ' ', menu.back);
                 }
                 ops.wmove(win, cy, cx + menu.spc_cols) catch {};
             }
@@ -1154,7 +1191,7 @@ pub fn postMenu(menu: *Menu, win: *window.Window) Error!void {
 pub fn unpostMenu(menu: *Menu) Error!void {
     if (!menu.posted) return error.NotPosted;
     if (menu.win) |win| {
-        clearRegion(menu, win);
+        clearRegion(menu, win, attr.A_NORMAL);
         ops.wmove(win, 0, 0) catch {};
     }
     menu.win = null;
@@ -1357,6 +1394,10 @@ fn fillWindow(win: *window.Window, ch: u8) void {
             win.setCell(y, x, c) catch unreachable;
         }
     }
+}
+
+fn expectCellAttr(win: *window.Window, y: usize, x: usize, expected: attr.chtype) !void {
+    try testing.expectEqual(expected, (win.getCell(y, x) catch unreachable).attr);
 }
 
 test "item and menu lifecycle with zero leaks" {
@@ -1609,6 +1650,59 @@ test "postMenu renders the grid and marks the current item" {
     // Posting twice is E_POSTED; freeing a posted menu is too.
     try testing.expectError(error.Posted, postMenu(f.menu, win));
     try testing.expectError(error.Posted, freeMenu(allocator, f.menu));
+}
+
+test "postMenu applies fore, back and grey to the posted grid" {
+    const allocator = testing.allocator;
+    const f = try fixture(allocator, &.{ "ab", "cd", "ef" }, &.{});
+    defer f.deinit(allocator);
+    const menu = f.menu;
+
+    const fore: attr.chtype = attr.A_REVERSE | attr.A_BOLD;
+    const back: attr.chtype = attr.A_UNDERLINE;
+    const grey: attr.chtype = attr.A_DIM;
+    try setMenuFore(menu, fore);
+    try setMenuBack(menu, back);
+    try setMenuGrey(menu, grey);
+    // Multi-valued so a non-current item can hold a selected marker, and an
+    // inactive item for the grey attribute.
+    try menuOptsOff(menu, O_ONEVALUE);
+    try itemOptsOff(f.items[2], O_SELECTABLE);
+
+    const win = try window.create(allocator, 3, 3, 0, 0, 0);
+    defer window.destroy(win, allocator);
+    try postMenu(menu, win);
+    defer unpostMenu(menu) catch {};
+
+    // Posting clears the values, so select item 1 afterwards; the setter
+    // redraws the posted menu.
+    try setItemValue(f.items[1], true);
+
+    // Row 0 is the current item: marker back, name fore.
+    try expectCellAttr(win, 0, 0, back);
+    try expectCellAttr(win, 0, 1, fore);
+    try expectCellAttr(win, 0, 2, fore);
+    // Row 1 is selected but not current: the marker gains fore on top of
+    // back and the name is fore.
+    try expectCellAttr(win, 1, 0, back | fore);
+    try expectCellAttr(win, 1, 1, fore);
+    try expectCellAttr(win, 1, 2, fore);
+    // Row 2 is inactive: marker back, name grey.
+    try expectCellAttr(win, 2, 0, back);
+    try expectCellAttr(win, 2, 1, grey);
+    try expectCellAttr(win, 2, 2, grey);
+
+    // Moving the current item repaints: row 0 goes back, row 1's marker
+    // becomes the current (back) marker while its name stays fore.
+    try menuDriver(menu, REQ_NEXT_ITEM);
+    try expectCellAttr(win, 0, 0, back);
+    try expectCellAttr(win, 0, 1, back);
+    try expectCellAttr(win, 1, 0, back);
+    try expectCellAttr(win, 1, 1, fore);
+
+    // Attribute setters redraw a posted menu.
+    try setMenuFore(menu, attr.A_BLINK);
+    try expectCellAttr(win, 1, 1, attr.A_BLINK);
 }
 
 test "unpostMenu clears the menu region and keeps the rest" {
