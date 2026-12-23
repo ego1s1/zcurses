@@ -18,7 +18,8 @@
 //!
 //! Field attributes, justification, pad character, status bits, user
 //! pointers, form options, hooks, pages and growable/linked field flags are
-//! stored with accessors, but drawing does not apply attributes yet and the
+//! stored with accessors; posting paints each field's buffer text with `fore`
+//! and its padding cells with `back`, as C's field window does, but the
 //! posting path does not invoke hooks. The per-field window, actual buffer
 //! growth for dynamic fields, the field type driver and the key driver remain
 //! later PRs. postForm here paints each field's buffer into the form window
@@ -131,7 +132,7 @@ pub const Field = struct {
     page: i16 = 0,
     /// C pad: the character that fills the field.
     pad: u8 = ' ',
-    /// C fore/back: display attributes, stored but not drawn yet.
+    /// C fore/back: display attributes for buffer text and padding cells.
     fore: attr.chtype = attr.A_NORMAL,
     back: attr.chtype = attr.A_NORMAL,
     /// C maxgrow: maximum growth of a dynamic field, 0 for no limit.
@@ -140,6 +141,11 @@ pub const Field = struct {
     usrptr: ?*anyopaque = null,
     /// C arg: argument made for the field type (see the C ABI shim).
     arg: ?*anyopaque = null,
+    /// C type: the field type descriptor. The C ABI shim keeps the full type
+    /// table keyed by field; this slot only carries the descriptor pointer so
+    /// a duplicated field keeps its type identity. Null when the field has no
+    /// type, which leaves its driver validator slot null too.
+    type_descriptor: ?*anyopaque = null,
     /// C link: the next field sharing this field's buffers, null when alone.
     /// null is this field itself, so a chain is a cycle like C's.
     link: ?*Field = null,
@@ -321,42 +327,58 @@ pub const Form = struct {
         };
     }
 
+    /// Scroll origin the C refresh would settle on for this field's cursor:
+    /// a single-line field scrolls horizontally (form->begincol), a multi-row
+    /// field vertically (form->toprow). The merged FORM has no separate
+    /// toprow/begincol state, so the origin is derived from the per-field
+    /// cursor the driver keeps. At the field origin both are zero, exactly
+    /// like C before the cursor leaves the visible area.
+    fn scrollOrigin(field: *const Field) struct { row: usize, col: usize } {
+        if (field.bufferLength() == 0) return .{ .row = 0, .col = 0 };
+        const cursor = @min(field.cursor, field.bufferLength() - 1);
+        const row = cursor / field.dcols;
+        const col = cursor % field.dcols;
+        return .{
+            .row = if (row >= field.rows) row - field.rows + 1 else 0,
+            .col = if (col >= field.cols) col - field.cols + 1 else 0,
+        };
+    }
+
     /// C data_ahead: whether the current field of a posted form holds
-    /// non-padding data outside the visible area. The merged model never
-    /// scrolls, so the visible area starts at the field origin and the
-    /// off-screen cells are the buffer rows past `rows` (multi-row fields) or
-    /// the columns past `cols` (single-line fields).
+    /// non-padding data outside the visible area. The visible area starts at
+    /// the scroll origin, so the checked cells are the buffer rows past
+    /// `toprow + rows` (multi-row fields) or the columns past
+    /// `begincol + cols` (single-line fields), matching frm_data.c.
     pub fn dataAhead(self: *const Form) bool {
         if (!self.isPosted()) return false;
         const field = self.current orelse return false;
+        const origin = scrollOrigin(field);
 
         if (field.isSingleLine()) {
-            var pos = field.cols;
-            while (pos < field.dcols) : (pos += field.cols) {
+            var pos = origin.col + field.cols;
+            while (pos < field.dcols) {
                 const check_len = @min(field.cols, field.dcols - pos);
-                for (field.buf[pos .. pos + check_len]) |cell| {
-                    if (cell != field.pad) return true;
-                }
+                if (!onlyPadding(field.buf[0..field.dcols], pos, check_len, field.pad)) return true;
+                pos += field.cols;
             }
             return false;
         }
 
-        var row = field.rows;
+        var row = origin.row + field.rows;
         while (row < field.drows) : (row += 1) {
             const start = row * field.dcols;
-            for (field.buf[start .. start + field.dcols]) |cell| {
-                if (cell != field.pad) return true;
-            }
+            if (!onlyPadding(field.buf[start..][0..field.dcols], 0, field.cols, field.pad)) return true;
         }
         return false;
     }
 
     /// C data_behind: whether the current field of a posted form is scrolled
-    /// away from its beginning. The merged model has no scrolling offsets
-    /// (C toprow and begincol stay zero), so nothing is ever behind.
+    /// away from its beginning (form->toprow or form->begincol nonzero).
     pub fn dataBehind(self: *const Form) bool {
-        _ = self;
-        return false;
+        if (!self.isPosted()) return false;
+        const field = self.current orelse return false;
+        const origin = scrollOrigin(field);
+        return if (field.isSingleLine()) origin.col != 0 else origin.row != 0;
     }
 
     /// C form_opts: the option bits.
@@ -498,9 +520,9 @@ pub fn freeField(field: *Field, allocator: std.mem.Allocator) Error!void {
     allocator.destroy(field);
 }
 
-/// C dup_field: copy a field's geometry, attributes, options and buffers to a
-/// new independent field at `top`/`left`. The copy starts disconnected and,
-/// like C, without a page or changed status.
+/// C dup_field: copy a field's geometry, attributes, options, buffers and
+/// type descriptor to a new independent field at `top`/`left`. The copy starts
+/// disconnected and, like C, without a page or changed status.
 pub fn dupField(
     field: *Field,
     allocator: std.mem.Allocator,
@@ -530,6 +552,7 @@ pub fn dupField(
         .pad = field.pad,
         .maxgrow = field.maxgrow,
         .usrptr = field.usrptr,
+        .type_descriptor = field.type_descriptor,
         .buf = buf,
     };
     return copy;
@@ -846,6 +869,21 @@ fn buildPages(allocator: std.mem.Allocator, fields: []*Field) ![]Page {
     return pages;
 }
 
+/// C Only_Padding for one buffer row: the field window holds the buffer up to
+/// its last non-blank cell and the pad character after it, so a cell counts as
+/// padding when it is the pad or sits past the data end.
+fn onlyPadding(rowbuf: []const u8, start: usize, len: usize, pad: u8) bool {
+    var end = rowbuf.len;
+    while (end > 0 and (rowbuf[end - 1] == ' ' or rowbuf[end - 1] == '\t')) end -= 1;
+    const stop = @min(start + len, rowbuf.len);
+    var i = start;
+    while (i < stop) : (i += 1) {
+        const ch = if (i < end) rowbuf[i] else pad;
+        if (ch != pad) return false;
+    }
+    return true;
+}
+
 /// C _nc_First_Active_Field: the first selectable field on a page, else the
 /// first visible one, else the page's first field.
 fn firstFieldOnPage(form: *Form, page: usize) ?*Field {
@@ -923,24 +961,39 @@ pub fn setFormSub(form: *Form, sub: ?*window.Window) Error!void {
 // Posting
 // ---------------------------------------------------------------------------
 
-/// Paint one field's visible rows into `win` at its top/left offsets.
+/// Paint one field's visible rows into `win` at its top/left offsets. C makes
+/// a field window whose background is the field pad with `back` and whose
+/// attributes are `fore`, erases it, then writes the buffer data; the merged
+/// painter does the same per cell directly in the form window.
 fn renderField(win: *window.Window, field: *Field) Error!void {
     const top: usize = @intCast(field.top);
     const left: usize = @intCast(field.left);
+    // set_max_field with O_INPUT_LIMIT may shrink dcols below cols.
+    const width = @min(field.cols, field.dcols);
 
     var row: usize = 0;
     while (row < field.rows) : (row += 1) {
         const start = row * field.dcols;
-        // set_max_field with O_INPUT_LIMIT may shrink dcols below cols.
-        const width = @min(field.cols, field.dcols);
-        const text = field.buf[start..][0..width];
+        const rowbuf = field.buf[start..][0..field.dcols];
+        // Buffer_To_Window stops at the last non-blank cell; the rest of the
+        // erased window keeps the pad/background cell.
+        var data_end: usize = rowbuf.len;
+        while (data_end > 0 and (rowbuf[data_end - 1] == ' ' or rowbuf[data_end - 1] == '\t')) data_end -= 1;
+
         const y = top + row;
         ops.wmove(win, @intCast(y), @intCast(left)) catch return error.NoRoom;
-        addch.waddnstr(win, text, -1) catch |err| switch (err) {
-            // The corner cell is written before the wrap is refused.
-            error.CannotScroll => {},
-            error.OutOfBounds => return error.NoRoom,
-        };
+        var col: usize = 0;
+        while (col < width) : (col += 1) {
+            const in_data = col < data_end;
+            const ch = if (in_data) rowbuf[col] else field.pad;
+            const attrs = if (in_data) field.fore else field.back;
+            addch.waddch(win, @as(attr.chtype, ch) | (attrs & attr.A_ATTRIBUTES)) catch |err| switch (err) {
+                // The corner cell is written before the wrap is refused; C's
+                // waddnstr stops at the first failure and resumes next row.
+                error.CannotScroll => break,
+                error.OutOfBounds => return error.NoRoom,
+            };
+        }
     }
 }
 
@@ -996,6 +1049,29 @@ fn expectBlankWindow(win: *window.Window) !void {
             try std.testing.expectEqual(@as(c_int, ' '), (try win.getCell(y, x)).chars[0]);
         }
     }
+}
+
+fn expectCellAttr(win: *window.Window, y: usize, x: usize, expected: attr.chtype) !void {
+    try std.testing.expectEqual(expected, (try win.getCell(y, x)).attr);
+}
+
+/// Test helper: give a field a wider buffer row, as dynamic growth would.
+/// The C ABI grows the real buffer; the merged slice has no growth path yet,
+/// so the test rewrites the owned buffer and dcols directly.
+fn widenBuffer(allocator: std.mem.Allocator, field: *Field, new_dcols: usize) !void {
+    const cells = field.drows * new_dcols;
+    const buf = try allocator.alloc(u8, cells + 1);
+    @memset(buf[0..cells], ' ');
+    buf[cells] = 0;
+    for (0..field.drows) |row| {
+        const old = row * field.dcols;
+        const new = row * new_dcols;
+        const len = @min(field.dcols, new_dcols);
+        @memcpy(buf[new..][0..len], field.buf[old..][0..len]);
+    }
+    allocator.free(field.buf);
+    field.buf = buf;
+    field.dcols = new_dcols;
 }
 
 test "newField allocates blank terminated buffers" {
@@ -1305,6 +1381,39 @@ test "postForm paints field buffers and unpostForm erases the window" {
     try unpostForm(form);
 }
 
+test "postForm paints buffer text with fore and padding with back" {
+    const allocator = std.testing.allocator;
+    const win = try window.create(allocator, 2, 8, 0, 0, 0);
+    defer window.destroy(win, allocator);
+
+    const field = try newField(allocator, 1, 6, 0, 0, 0, 0);
+    defer freeField(field, allocator) catch unreachable;
+    try setFieldFore(field, attr.A_BOLD);
+    try setFieldBack(field, attr.A_UNDERLINE);
+    try setFieldPad(field, '.');
+    // "a b" is data, including the inner space, up to the last non-blank.
+    try setFieldBuffer(field, 0, "a b");
+
+    const list = try allocator.alloc(*Field, 1);
+    list[0] = field;
+    const form = try newForm(allocator, list);
+    defer freeForm(form, allocator) catch unreachable;
+    try setFormWin(form, win);
+    try postForm(form);
+    defer unpostForm(form) catch {};
+
+    try expectText(win, 0, 0, "a b...");
+    // Data cells carry fore, padding cells the pad with back.
+    try expectCellAttr(win, 0, 0, attr.A_BOLD);
+    try expectCellAttr(win, 0, 1, attr.A_BOLD);
+    try expectCellAttr(win, 0, 2, attr.A_BOLD);
+    try expectCellAttr(win, 0, 3, attr.A_UNDERLINE);
+    try expectCellAttr(win, 0, 4, attr.A_UNDERLINE);
+    try expectCellAttr(win, 0, 5, attr.A_UNDERLINE);
+    // Cells outside the field rectangle are untouched.
+    try expectCellAttr(win, 0, 6, attr.A_NORMAL);
+}
+
 test "postForm writes a field that ends in the window corner" {
     const allocator = std.testing.allocator;
     const win = try window.create(allocator, 2, 4, 0, 0, 0);
@@ -1414,6 +1523,24 @@ test "dupField copies attributes and linkField shares buffers" {
     try freeField(original, allocator);
     field = null;
     try std.testing.expectEqualStrings("yo", getFieldBuffer(linked, 0).?[0..2]);
+}
+
+test "dupField carries the field type descriptor" {
+    const allocator = std.testing.allocator;
+    const field = try newField(allocator, 1, 2, 0, 0, 0, 0);
+    defer freeField(field, allocator) catch unreachable;
+
+    // Without a type the optional slot is null, so a driver's parallel
+    // validators slice keeps a null entry for this field.
+    try std.testing.expectEqual(@as(?*anyopaque, null), field.type_descriptor);
+
+    var descriptor: u32 = 1; // Stands in for a C FIELDTYPE pointer.
+    field.type_descriptor = &descriptor;
+    const copy = try dupField(field, allocator, 1, 0);
+    defer freeField(copy, allocator) catch unreachable;
+
+    // The descriptor is copied by identity, like C's _nc_Copy_Type.
+    try std.testing.expectEqual(@as(?*anyopaque, &descriptor), copy.type_descriptor);
 }
 
 test "pages split at new-page fields and setFormPage moves the current field" {
@@ -1567,6 +1694,74 @@ test "dataAhead reports off-screen rows of a posted multi-row field" {
     try form.setCurrentField(single);
     try setFieldBuffer(single, 0, "xyz");
     try std.testing.expect(!form.dataAhead());
+}
+
+test "dataAhead and dataBehind follow C's scroll origin truth table" {
+    const allocator = std.testing.allocator;
+    const win = try window.create(allocator, 6, 10, 0, 0, 0);
+    defer window.destroy(win, allocator);
+
+    // Multi-row field: 2 visible rows of 4 over 4 buffer rows.
+    const multi = try newField(allocator, 2, 4, 0, 0, 2, 0);
+    defer freeField(multi, allocator) catch unreachable;
+    // Single-line field widened to 8 buffer columns over 4 visible ones,
+    // standing in for a dynamic field.
+    const single = try newField(allocator, 1, 4, 3, 0, 0, 0);
+    defer freeField(single, allocator) catch unreachable;
+    try widenBuffer(allocator, single, 8);
+
+    const list = try allocator.alloc(*Field, 2);
+    list[0] = multi;
+    list[1] = single;
+    const form = try newForm(allocator, list);
+    defer freeForm(form, allocator) catch unreachable;
+    try setFormWin(form, win);
+
+    // Not posted: C returns false for both.
+    try std.testing.expect(!form.dataAhead());
+    try std.testing.expect(!form.dataBehind());
+
+    try postForm(form);
+    defer unpostForm(form) catch {};
+
+    // At the origin with blank off-screen rows neither is set.
+    try std.testing.expect(!form.dataAhead());
+    try std.testing.expect(!form.dataBehind());
+
+    // Data on an off-screen row is ahead, nothing is behind yet.
+    try setFieldBuffer(multi, 0, "abcdefghijkl");
+    try std.testing.expect(form.dataAhead());
+    try std.testing.expect(!form.dataBehind());
+
+    // A cursor past the visible rows scrolls the origin down...
+    multi.cursor = 2 * multi.dcols;
+    try std.testing.expect(form.dataBehind());
+    // ...so only the last row is still checked for data ahead.
+    try std.testing.expect(!form.dataAhead());
+    try setFieldBuffer(multi, 0, "abcdefghijklmnop");
+    try std.testing.expect(form.dataAhead());
+
+    // A cursor inside the visible rows stays at the origin.
+    multi.cursor = multi.dcols;
+    try std.testing.expect(!form.dataBehind());
+
+    // Single-line fields scroll by columns: 4 visible of 8, cursor at 4.
+    try form.setCurrentField(single);
+    try setFieldBuffer(single, 0, "abcdefgh");
+    single.cursor = 0;
+    try std.testing.expect(!form.dataBehind());
+    try std.testing.expect(form.dataAhead());
+    single.cursor = 4;
+    try std.testing.expect(form.dataBehind());
+    try std.testing.expect(form.dataAhead());
+
+    // Trailing blanks are padding in the C window model even when the field
+    // pad is not a space: the window keeps the pad past the data end.
+    try setFieldPad(single, '.');
+    try setFieldBuffer(single, 0, "abcd    ");
+    single.cursor = 0;
+    try std.testing.expect(!form.dataAhead());
+    try std.testing.expect(!form.dataBehind());
 }
 
 test "form options, hooks and userptr round-trip" {
