@@ -9,6 +9,7 @@ const std = @import("std");
 const cell = @import("../core/cell.zig");
 const line = @import("../core/line.zig");
 const window = @import("../core/window.zig");
+const addch = @import("addch.zig");
 
 /// wscrl fails like C ERR when the window's scroll flag is off (scrollok).
 pub const ScrollError = error{ScrollDisabled};
@@ -76,12 +77,11 @@ pub fn scrollWindow(
 
 /// C wscrl(win, n): scroll the window by `n` when the window's scroll flag is
 /// on. Scroll regions (wsetscrreg) are not ported yet, so the region is the
-/// whole window. C fills with the window background (_nc_bkgd), which the
-/// merged WINDOW does not carry yet, so the blank cell is used.
+/// whole window. C fills with the window background (_nc_bkgd).
 pub fn wscrl(win: *window.Window, n: i32) ScrollError!void {
     if (!win.isScrollok()) return error.ScrollDisabled;
     if (n != 0) {
-        scrollWindow(win, n, 0, win.maxy, line.blankCell());
+        scrollWindow(win, n, 0, win.maxy, addch.render(win, win.background));
     }
 }
 
@@ -92,7 +92,7 @@ pub fn winsdelln(win: *window.Window, n: i32) void {
     if (n != 0) {
         // C negates n in int (undefined at INT_MIN); wrapping matches the
         // two's complement result.
-        scrollWindow(win, -%n, win.cury, win.maxy, line.blankCell());
+        scrollWindow(win, -%n, win.cury, win.maxy, addch.render(win, win.background));
     }
 }
 

@@ -471,7 +471,13 @@ fn mouseKey(input: *Input, state: *mouse.MouseState) GetchError!?i32 {
                 attempt.record(byte);
                 switch (state.feed(byte)) {
                     .need_more => {},
-                    .event => return tries.KEY_MOUSE,
+                    .event => {
+                        // Land the completed report in the ring now: C's
+                        // wgetch parses the run before returning KEY_MOUSE,
+                        // and getmouse right after must find the event.
+                        _ = state.flush();
+                        return tries.KEY_MOUSE;
+                    },
                     .invalid => {
                         attempt.restoreCooked();
                         return attempt.consumed[0];

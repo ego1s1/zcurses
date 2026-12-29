@@ -34,6 +34,17 @@ pub const ascii_acs: Acs = .{
     .lrcorner = '+',
 };
 
+/// C's default border characters: the ACS codes tagged A_ALTCHARSET, which
+/// the emitter translates through the terminal's acsc table (smacs mode).
+pub const default_acs: Acs = .{
+    .vline = 'x' | attr.A_ALTCHARSET, // ACS_VLINE
+    .hline = 'q' | attr.A_ALTCHARSET, // ACS_HLINE
+    .ulcorner = 'l' | attr.A_ALTCHARSET, // ACS_ULCORNER
+    .urcorner = 'k' | attr.A_ALTCHARSET, // ACS_URCORNER
+    .llcorner = 'm' | attr.A_ALTCHARSET, // ACS_LLCORNER
+    .lrcorner = 'j' | attr.A_ALTCHARSET, // ACS_LRCORNER
+};
+
 /// Border characters; zero means "use the Acs default" as in C wborder.
 pub const Border = struct {
     left: chtype = 0,

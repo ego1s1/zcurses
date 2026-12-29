@@ -80,6 +80,12 @@ pub const Window = struct {
     /// views and the narrow chtype is derived from it. The merged erase
     /// paths do not consult it yet.
     background: cell.NCURSES_CH_T = line.blankCell(),
+    /// C win->_attrs: current attribute word applied to new cells by
+    /// render_char (base/addch.zig). May carry color-pair bits from
+    /// attron(COLOR_PAIR(n)).
+    attrs: attr.attr_t = attr.A_NORMAL,
+    /// C win->_color: current color pair applied to new cells when nonzero.
+    pair: i32 = 0,
     /// C win->_idlok: allow insert/delete-line optimization.
     idlok: bool = false,
     /// C win->_idcok: allow insert/delete-character optimization (C default
@@ -123,6 +129,33 @@ pub const Window = struct {
     pub fn setCell(self: *Window, y: usize, x: usize, value: cell.NCURSES_CH_T) CellError!void {
         if (!self.inBounds(y, x)) return error.OutOfBounds;
         self.line[y].text[x] = value;
+    }
+
+    /// C wsyncup: mark the region this window covers in every ancestor
+    /// changed, so a parent refresh repaints over aliased subwindow rows.
+    pub fn syncUp(self: *Window) void {
+        var child = self;
+        while (child.subwindow()) |sub| {
+            const parent = sub.parent;
+            const top: usize = @intCast(sub.pary);
+            const left: i64 = sub.parx;
+            const right: i64 = left + child.maxx;
+            const last_x: i64 = @min(right, parent.maxx);
+            var row: usize = 0;
+            while (row <= @as(usize, @intCast(child.maxy))) : (row += 1) {
+                const parent_row = top + row;
+                if (parent_row > @as(usize, @intCast(parent.maxy))) break;
+                const target = &parent.line[parent_row];
+                if (last_x < left) continue;
+                if (target.firstchar == line.NOCHANGE or target.firstchar > left) {
+                    target.firstchar = @intCast(left);
+                }
+                if (target.lastchar == line.NOCHANGE or target.lastchar < last_x) {
+                    target.lastchar = @intCast(last_x);
+                }
+            }
+            child = parent;
+        }
     }
 
     /// The parent reference of a subwindow (C win->_parent), if any.
@@ -352,6 +385,10 @@ pub fn derwin(
         .begy = @intCast(abs_y),
         .begx = @intCast(abs_x),
         .flags = flags,
+        // C _nc_makenew carries the parent's rendition into the child.
+        .attrs = parent.attrs,
+        .pair = parent.pair,
+        .background = parent.background,
         .regtop = 0,
         .regbottom = @intCast(rows_count - 1),
         .ownership = .{ .subwindow = .{

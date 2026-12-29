@@ -18,9 +18,9 @@
 //! second screen shares the first one's table, like the single termios state
 //! in src/cabi/lifecycle.zig.
 //!
-//! Window attributes: the merged Window does not carry C's `_attrs` and
-//! `_color` fields yet (see src/core/scrfile.zig), so the shim keeps them in a
-//! side table keyed by the WINDOW handle until the window core owns them.
+//! Window attributes: C's `_attrs` and `_color` live on the merged Window
+//! (Window.attrs / Window.pair) and are applied to new cells by
+//! base/addch.zig render().
 //!
 //! assume_default_colors stays a stub: the merged ColorTable has no
 //! default-color (-1) entries and rejects negative colors, so it cannot
@@ -39,6 +39,8 @@ const pair_alloc = @import("../core/pair_alloc.zig");
 const screen = @import("../core/screen.zig");
 const window = @import("../core/window.zig");
 const fallback = @import("../gen/fallback.zig");
+const parse = @import("../tinfo/parse.zig");
+const tparm_core = @import("../tinfo/tparm.zig");
 
 const WINDOW = cabi.WINDOW;
 const Window = window.Window;
@@ -158,10 +160,39 @@ export fn init_color(c: color_t, r: color_t, g: color_t, b: color_t) callconv(.c
     const limit = 1000;
     if (r < 0 or r > limit or g < 0 or g > limit or b < 0 or b > limit) return ERR;
     // The merged ColorTable has no initColor method yet; write the entry the
-    // way initColorTable fills it. Emitting the palette to the terminal is a
-    // later output integration concern.
+    // way initColorTable fills it.
     color_table.colors[@intCast(c)] = .{ .r = r, .g = g, .b = b };
+    emitInitColor(c, r, g, b);
     return OK;
+}
+
+/// Emit the terminal's initc sequence for a redefined palette entry, when
+/// the entry offers one and the terminal can change colors.
+fn emitInitColor(c: color_t, r: color_t, g: color_t, b: color_t) void {
+    const sp = lifecycle.currentScreen() orelse return;
+    const term = if (sp.termtype) |*value| value else return;
+    if (!can_change_color()) return;
+    // A palette is a property of the terminal device; emitting it to a
+    // redirected descriptor would corrupt whatever stream that is.
+    if (std.c.isatty(sp.output_fd) == 0) return;
+    const cap_index = comptime parse.lookupCap("initc") orelse return;
+    const cap = term.stringBytes(cap_index.index) orelse return;
+    var buffer: [128]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    const values = [_]tparm_core.Value{
+        .{ .number = c },
+        .{ .number = r },
+        .{ .number = g },
+        .{ .number = b },
+    };
+    tparm_core.expand(&writer, cap, &values) catch return;
+    const bytes = writer.buffered();
+    var written: usize = 0;
+    while (written < bytes.len) {
+        const count = std.c.write(sp.output_fd, bytes[written..].ptr, bytes.len - written);
+        if (count <= 0) return;
+        written += @intCast(count);
+    }
 }
 
 export fn color_content(c: color_t, r: ?*color_t, g: ?*color_t, b: ?*color_t) callconv(.c) c_int {
@@ -223,60 +254,51 @@ export fn free_pair(pair: c_int) callconv(.c) c_int {
 // Window attributes
 // ---------------------------------------------------------------------------
 
-/// C WINDOW `_attrs` and `_color`. The merged Window has no such fields yet,
-/// so entries live here and are never reclaimed: the table lives for the
-/// process like C's SCREEN-owned storage, and a recycled window address could
-/// inherit stale attributes until the window core owns the state.
-const AttrState = struct {
-    /// Attribute bits; color bits can be present, as in C's `_attrs`.
-    attrs: attr_t = 0,
-    /// The pair C keeps in `_color` (int in the configured wide build).
-    pair: c_int = 0,
-};
-
-var attr_states: std.AutoHashMapUnmanaged(*Window, AttrState) = .{};
-
-fn attrState(win: *Window) AttrState {
-    return attr_states.get(win) orelse .{};
+/// The pair table's content for the doupdate color hook
+/// (cabi/windows.zig), or null before start_color. Pair 0 reports the
+/// seeded defaults.
+pub fn pairContentOrNull(pair: i32) ?color.ColorPair {
+    if (!color_ready or pair < 0 or pair > std.math.maxInt(pair_t)) return null;
+    return color_table.pairContent(@intCast(pair)) catch return null;
 }
 
-fn attrStateMut(win: *Window) ?*AttrState {
-    const gop = attr_states.getOrPut(allocator, win) catch return null;
-    if (!gop.found_existing) gop.value_ptr.* = .{};
-    return gop.value_ptr;
+/// Reset both pair tables (C reset_color_pairs); the extended override map
+/// lives in cabi/extcolor.zig and clears itself.
+pub fn resetPairsNarrow() void {
+    if (!color_ready) return;
+    color_table.resetPairs();
 }
 
 fn wattrOn(win: *Window, at: attr_t) c_int {
-    const state = attrStateMut(win) orelse return ERR;
-    state.attrs |= at & attr.A_ATTRIBUTES;
+    win.attrs |= at & attr.A_ATTRIBUTES;
+    // attron(COLOR_PAIR(n)) selects the pair through the attribute word;
+    // keep the separate pair field in step so wattr_get reports it.
+    const p = attr.PairNumber(at);
+    if (p != 0) win.pair = p;
     return OK;
 }
 
 fn wattrOff(win: *Window, at: attr_t) c_int {
-    const state = attrStateMut(win) orelse return ERR;
-    state.attrs &= ~(at & attr.A_ATTRIBUTES);
+    win.attrs &= ~(at & attr.A_ATTRIBUTES);
     return OK;
 }
 
 fn wattrSet(win: *Window, at: attr_t) c_int {
-    const state = attrStateMut(win) orelse return ERR;
-    state.attrs = at;
-    state.pair = attr.PairNumber(at);
+    win.attrs = at;
+    win.pair = attr.PairNumber(at);
     return OK;
 }
 
 fn wattrSetPair(win: *Window, at: attr_t, p: pair_t, opts: ?*anyopaque) c_int {
-    const state = attrStateMut(win) orelse return ERR;
-    state.attrs = at & ~attr.A_COLOR;
-    state.pair = if (opts) |o| @as(*c_int, @ptrCast(@alignCast(o))).* else p;
+    win.attrs = at & ~attr.A_COLOR;
+    win.pair = if (opts) |o| @as(*c_int, @ptrCast(@alignCast(o))).* else p;
     return OK;
 }
 
 fn wattrGet(win: *Window, at: ?*attr_t, p: ?*pair_t, opts: ?*anyopaque) c_int {
-    const state = attrState(win);
-    if (at) |out| out.* = state.attrs;
-    if (p) |out| out.* = @truncate(state.pair);
-    if (opts) |o| @as(*c_int, @ptrCast(@alignCast(o))).* = state.pair;
+    if (at) |out| out.* = win.attrs;
+    if (p) |out| out.* = @truncate(win.pair);
+    if (opts) |o| @as(*c_int, @ptrCast(@alignCast(o))).* = win.pair;
     return OK;
 }
 
@@ -399,10 +421,6 @@ test "color pair helpers pack and unpack the attr field" {
 test "window attribute on off set and get round trip" {
     const win = try window.create(std.testing.allocator, 2, 2, 0, 0, 0);
     defer window.destroy(win, std.testing.allocator);
-    defer {
-        attr_states.deinit(allocator);
-        attr_states = .{};
-    }
     const handle: *WINDOW = @ptrCast(win);
 
     var at: attr_t = 1;

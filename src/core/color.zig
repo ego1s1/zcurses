@@ -186,6 +186,13 @@ pub const ColorTable = struct {
         self.pairs[index] = .{ .fg = f, .bg = b };
     }
 
+    /// C reset_color_pairs: every pair returns to its zero entry, with pair 0
+    /// back at the seeded defaults.
+    pub fn resetPairs(self: *ColorTable) void {
+        for (self.pairs) |*pair| pair.* = .{};
+        if (self.pairs.len > 0) self.pairs[0] = .{ .fg = default_fg, .bg = default_bg };
+    }
+
     /// C pair_content: return the colors stored for a pair index, growing the
     /// table to reach it when needed.
     pub fn pairContent(self: *ColorTable, pair: pair_t) ColorError!ColorPair {

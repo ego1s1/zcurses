@@ -46,14 +46,20 @@ pub fn wmove(win: *window.Window, y: i32, x: i32) error{OutOfBounds}!void {
     win.flags |= window.HASMOVED;
 }
 
-/// C werase: fill every row with the background (blank here), mark each row
+/// C _nc_bkgd: the cell fills are written with — the window background
+/// re-rendered through the window's current attributes and pair.
+fn fillCell(win: *window.Window) cell.NCURSES_CH_T {
+    return addch.render(win, win.background);
+}
+
+/// C werase: fill every row with the background, mark each row
 /// fully changed (firstchar 0, lastchar maxx), home the cursor and clear
 /// _WRAPPED. Does not touch the _clear flag.
 pub fn werase(win: *window.Window) void {
     if (win.maxy < 0 or win.maxx < 0) return;
     const maxy: usize = @intCast(win.maxy);
     const maxx: usize = @intCast(win.maxx);
-    const blank = line.blankCell();
+    const blank = fillCell(win);
 
     for (win.line[0 .. maxy + 1]) |*row| {
         for (row.text[0 .. maxx + 1]) |*slot| slot.* = blank;
@@ -87,7 +93,7 @@ pub fn wclrtoeol(win: *window.Window) error{OutOfBounds}!void {
     const row = &win.line[y];
 
     addch.changedToEol(row, win.curx, win.maxx);
-    for (row.text[x..]) |*slot| slot.* = line.blankCell();
+    for (row.text[x..]) |*slot| slot.* = fillCell(win);
 }
 
 /// C wclrtobot: clear from the cursor to the end of the window, dirtying each
@@ -95,7 +101,7 @@ pub fn wclrtoeol(win: *window.Window) error{OutOfBounds}!void {
 pub fn wclrtobot(win: *window.Window) error{OutOfBounds}!void {
     if (!positionLegal(win)) return error.OutOfBounds;
 
-    const blank = line.blankCell();
+    const blank = fillCell(win);
     var startx: usize = @intCast(win.curx);
     var y: usize = @intCast(win.cury);
     const maxy: usize = @intCast(win.maxy);
@@ -120,7 +126,7 @@ pub fn wdelch(win: *window.Window) error{OutOfBounds}!void {
     addch.changedToEol(row, win.curx, win.maxx);
     var i = x;
     while (i < maxx) : (i += 1) row.text[i] = row.text[i + 1];
-    row.text[maxx] = line.blankCell();
+    row.text[maxx] = fillCell(win);
 }
 
 /// C _nc_insert_ch's narrow path: insert one cell at the cursor, shifting the

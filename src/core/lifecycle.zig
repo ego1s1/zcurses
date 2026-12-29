@@ -69,7 +69,9 @@ pub const max_ripoffs: usize = 5;
 pub const Prescreen = struct {
     filter_mode: bool = false,
     use_env: bool = true,
-    use_tioctl: bool = false,
+    /// ncurses defaults to consulting TIOCGWINSZ; use_env's LINES/COLUMNS
+    /// still take precedence when set.
+    use_tioctl: bool = true,
     /// Pending ripoffline callbacks in registration order.
     ripoffs: [max_ripoffs]Ripoff = @splat(.{}),
     ripoff_count: usize = 0,
@@ -132,7 +134,7 @@ pub fn setupScreen(
     var entry_bytes = try capture.take();
     errdefer if (entry_bytes) |bytes| allocator.free(bytes);
 
-    const size = screenSize(&term, options.output_fd);
+    const size = screenSize(&term, options.output_fd, env, prescreen_settings.use_env, prescreen_settings.use_tioctl);
     const sp = try screen.newterm(allocator, size.lines, size.columns);
     errdefer screen.delscreen(sp);
 
@@ -203,18 +205,44 @@ pub fn newTerm(
     return setupScreen(allocator, io, env, options);
 }
 
-/// C _nc_get_screensize: the terminfo entry when it has a positive size, then
-/// the kernel's TIOCGWINSZ answer, then the 80 by 24 default.
-fn screenSize(term: *const tt.Termtype, output_fd: std.posix.fd_t) resize.Size {
-    const term_lines = term.numbers[fallback.caps.numbers.lines];
-    const term_columns = term.numbers[fallback.caps.numbers.cols];
-    if (term_lines > 0 and term_columns > 0) {
-        return .{ .lines = @intCast(term_lines), .columns = @intCast(term_columns) };
+/// C _nc_get_screensize, resolved per dimension: LINES/COLUMNS from the
+/// environment when use_env allows, then the kernel's TIOCGWINSZ answer
+/// when use_tioctl allows, then the terminfo entry, then 80 by 24.
+fn screenSize(
+    term: *const tt.Termtype,
+    output_fd: std.posix.fd_t,
+    env: setup.Env,
+    use_env: bool,
+    use_tioctl: bool,
+) resize.Size {
+    var lines: usize = 0;
+    var columns: usize = 0;
+    if (use_env) {
+        if (env.get("LINES")) |value| lines = parseEnvSize(value);
+        if (env.get("COLUMNS")) |value| columns = parseEnvSize(value);
     }
-    if (resize.terminalSize(output_fd)) |size| {
-        return .{ .lines = size.lines, .columns = size.columns };
+    if (use_tioctl and (lines == 0 or columns == 0)) {
+        if (resize.terminalSize(output_fd)) |size| {
+            if (lines == 0) lines = size.lines;
+            if (columns == 0) columns = size.columns;
+        }
     }
-    return .{ .lines = 24, .columns = 80 };
+    if (lines == 0) {
+        const term_lines = term.numbers[fallback.caps.numbers.lines];
+        if (term_lines > 0) lines = @intCast(term_lines);
+    }
+    if (columns == 0) {
+        const term_columns = term.numbers[fallback.caps.numbers.cols];
+        if (term_columns > 0) columns = @intCast(term_columns);
+    }
+    if (lines == 0) lines = 24;
+    if (columns == 0) columns = 80;
+    return .{ .lines = lines, .columns = columns };
+}
+
+fn parseEnvSize(text: []const u8) usize {
+    const value = std.fmt.parseInt(i64, std.mem.trim(u8, text, " \t"), 10) catch return 0;
+    return if (value > 0) @intCast(value) else 0;
 }
 
 pub const InitError = SetupError || error{NoScreen};
@@ -343,6 +371,18 @@ pub const CapsIndices = struct {
     auto_right_margin: ?usize = null,
     /// ceol_standout_glitch (boolean).
     ceol_standout_glitch: ?usize = null,
+    /// enter_am_mode (smam) / exit_am_mode (rmam): the automargin pair the
+    /// lower-right-corner workaround toggles.
+    enter_am_mode: ?usize = null,
+    exit_am_mode: ?usize = null,
+    /// parm_ich, enter_insert_mode (smir), exit_insert_mode (rmir) and
+    /// insert_character (ich1): the corner insert fallback.
+    parm_ich: ?usize = null,
+    enter_insert_mode: ?usize = null,
+    exit_insert_mode: ?usize = null,
+    insert_character: ?usize = null,
+    /// acsc: alternate character set pairs for ACS translation.
+    acsc: ?usize = null,
 };
 
 fn stringAt(term: *const tt.Termtype, index: ?usize) ?[]const u8 {
@@ -417,6 +457,15 @@ pub fn updateCaps(term: *const tt.Termtype, indices: CapsIndices) cost.Error!upd
         .el1_cost = capCost(clr_bol),
         .ceol_standout_glitch = booleanAt(term, indices.ceol_standout_glitch) orelse false,
         .auto_right_margin = booleanAt(term, indices.auto_right_margin) orelse true,
+        .enter_am_mode = stringAt(term, indices.enter_am_mode),
+        .exit_am_mode = stringAt(term, indices.exit_am_mode),
+        .corner_insert = .{
+            .parm_ich = stringAt(term, indices.parm_ich),
+            .enter_insert_mode = stringAt(term, indices.enter_insert_mode),
+            .exit_insert_mode = stringAt(term, indices.exit_insert_mode),
+            .insert_character = stringAt(term, indices.insert_character),
+        },
+        .acs_string = stringAt(term, indices.acsc),
     };
 }
 
@@ -840,19 +889,39 @@ test "delscreen frees the terminfo entry and windows with zero leaks" {
     try testing.expectEqual(@as(?*Screen, null), currentScreen());
 }
 
-test "screenSize prefers terminfo, then the ioctl, then 80 by 24" {
+test "screenSize prefers env, then the ioctl, then terminfo, then 80 by 24" {
     var term: tt.Termtype = .{};
+    const no_env: setup.Env = .{ .pairs = &.{} };
     // An invalid descriptor cannot answer TIOCGWINSZ.
     try testing.expectEqual(
         resize.Size{ .lines = 24, .columns = 80 },
-        screenSize(&term, -1),
+        screenSize(&term, -1, no_env, true, true),
     );
 
     term.numbers[fallback.caps.numbers.cols] = 100;
     term.numbers[fallback.caps.numbers.lines] = 40;
     try testing.expectEqual(
         resize.Size{ .lines = 40, .columns = 100 },
-        screenSize(&term, -1),
+        screenSize(&term, -1, no_env, true, true),
+    );
+
+    // LINES/COLUMNS win over terminfo when use_env allows, per dimension.
+    const sized: setup.Env = .{ .pairs = &.{
+        .{ .name = "LINES", .value = "33" },
+        .{ .name = "COLUMNS", .value = "111" },
+    } };
+    try testing.expectEqual(
+        resize.Size{ .lines = 33, .columns = 111 },
+        screenSize(&term, -1, sized, true, true),
+    );
+    try testing.expectEqual(
+        resize.Size{ .lines = 40, .columns = 100 },
+        screenSize(&term, -1, sized, false, true),
+    );
+    const lines_only: setup.Env = .{ .pairs = &.{.{ .name = "LINES", .value = "9" }} };
+    try testing.expectEqual(
+        resize.Size{ .lines = 9, .columns = 100 },
+        screenSize(&term, -1, lines_only, true, true),
     );
 }
 
@@ -875,8 +944,14 @@ test "screenSize falls back to TIOCGWINSZ on a pty" {
     defer _ = std.c.close(slave);
 
     const term: tt.Termtype = .{};
+    const no_env: setup.Env = .{ .pairs = &.{} };
     try testing.expectEqual(
         resize.Size{ .lines = 30, .columns = 100 },
-        screenSize(&term, slave),
+        screenSize(&term, slave, no_env, true, true),
+    );
+    // use_tioctl(false) skips the kernel answer entirely.
+    try testing.expectEqual(
+        resize.Size{ .lines = 24, .columns = 80 },
+        screenSize(&term, slave, no_env, true, false),
     );
 }

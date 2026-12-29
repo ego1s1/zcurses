@@ -86,7 +86,7 @@ export var COLS: c_int = 0;
 export var LINES: c_int = 0;
 
 /// C `ESCDELAY`: milliseconds wgetch waits after an ESC.
-export var ESCDELAY: c_int = 1000;
+pub export var ESCDELAY: c_int = 1000;
 
 /// C `TABSIZE`: the tab stop width addch expands.
 export var TABSIZE: c_int = 8;
@@ -267,11 +267,19 @@ pub fn publish(sp: ?*Screen) void {
         stdscr = windowHandle(current.stdscr);
         curscr = windowHandle(current.curscr);
         newscr = windowHandle(current.newscr);
-        LINES = @intCast(current.lines);
+        // C's LINES tracks stdscr's height, so lines stolen by ripoffline
+        // (which shrink stdscr but not the physical screen) drop out of it.
+        LINES = if (current.stdscr) |win| @intCast(win.height()) else @intCast(current.lines);
         COLS = @intCast(current.columns);
         if (current.stdscr) |win| TABSIZE = @intCast(win.tabsize);
         COLORS = capNumber(current, fallback.caps.numbers.colors);
-        COLOR_PAIRS = capNumber(current, fallback.caps.numbers.pairs);
+        // C computes COLOR_PAIRS as COLORS*COLORS (every fg/bg combination
+        // is addressable), not the entry's pairs# cap (32767 for 256-colour
+        // entries, against the 65536 the C library reports).
+        COLOR_PAIRS = if (COLORS > 0)
+            @intCast(@as(i64, COLORS) * @as(i64, COLORS))
+        else
+            capNumber(current, fallback.caps.numbers.pairs);
         setTtytype(current);
         cur_term = @ptrCast(current);
         return;

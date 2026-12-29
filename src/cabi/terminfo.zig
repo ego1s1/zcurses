@@ -20,15 +20,14 @@
 //!
 //! Known gaps against the C library, all from merged APIs that are not wired:
 //! - `define_key`, `key_defined`, `keybound`, `keyok` and `has_key` operate on
-//!   this module's own key trie, seeded from the screen's terminfo entry. The
-//!   trie cabi/input.zig builds for wgetch is private to that module, so a
-//!   define_key mapping does not affect wgetch decoding.
-//! - `get_escdelay`/`set_escdelay` keep one process value; the input cabi
-//!   module constructs its Input with the merged core's default ESCDELAY, so
-//!   the value is not consumed by wgetch yet.
-//! - `vidputs`/`vidattr` cannot emit `setaf`/`setab`: the color pair table is
-//!   private to cabi/color.zig. The color hook emits `set_color_pair` for a
-//!   pair, and `orig_pair` when returning to pair 0.
+//!   this module's own key trie, seeded from the screen's terminfo entry.
+//!   User mappings are also replayed into the wgetch trie by cabi/input.zig
+//!   (see userMappings below), so they affect decoding too.
+//! - `get_escdelay`/`set_escdelay` read and write data.zig's exported
+//!   ESCDELAY, which the input module hands to every wgetch.
+//! - The color hook resolves a pair through cabi/color.zig's pair table and
+//!   emits `setaf`/`setab` (falling back to `set_color_pair` where a terminal
+//!   only offers that), and `orig_pair` for pair 0 / default components.
 //! - `curses_trace` stores the mask; the merged library has no trace points
 //!   wired to it.
 //! - `_nc_visbuf` rotates four 1 KiB static buffers and truncates longer
@@ -56,6 +55,7 @@ const tparm_core = @import("../tinfo/tparm.zig");
 const tputs = @import("../tinfo/tputs.zig");
 const mvcur_core = @import("../tty/mvcur.zig");
 const vidattr_core = @import("../tty/vidattr.zig");
+const color_mod = @import("color.zig");
 
 const Screen = screen.Screen;
 const Termtype = termtype.Termtype;
@@ -123,7 +123,7 @@ fn sleepMs(ms: u32) void {
 
 /// Standard capability index by name, checked against the expected kind at
 /// compile time. Null when the generated table has no such capability.
-fn capIndex(comptime name: []const u8, comptime kind: parse.CapKind) ?usize {
+pub fn capIndex(comptime name: []const u8, comptime kind: parse.CapKind) ?usize {
     @setEvalBranchQuota(100_000);
     const cap = comptime parse.lookupCap(name) orelse return null;
     if (cap.kind != kind) {
@@ -500,7 +500,7 @@ export fn killchar() callconv(.c) c_char {
 // Attribute output
 // ---------------------------------------------------------------------------
 
-const attribute_indices: lifecycle.AttributeIndices = .{
+pub const attribute_indices: lifecycle.AttributeIndices = .{
     .exit_attribute_mode = capIndex("sgr0", .string),
     .exit_alt_charset_mode = capIndex("rmacs", .string),
     .enter_alt_charset_mode = capIndex("smacs", .string),
@@ -533,7 +533,7 @@ var vid_state: vidattr_core.State = .{};
 
 /// Expand a `sgr` capability for vidattr_core. The merged hook type only carries
 /// writer errors, so a malformed format is reported as a write failure.
-fn expandVidAttributes(writer: *std.Io.Writer, format: []const u8, params: [9]i32) vidattr_core.Error!void {
+pub fn expandVidAttributes(writer: *std.Io.Writer, format: []const u8, params: [9]i32) vidattr_core.Error!void {
     var values: [tparm_core.max_params]tparm_core.Value = undefined;
     for (params, 0..) |param, index| values[index] = .{ .number = param };
     tparm_core.expand(writer, format, &values) catch |err| switch (err) {
@@ -542,39 +542,61 @@ fn expandVidAttributes(writer: *std.Io.Writer, format: []const u8, params: [9]i3
     };
 }
 
-/// The color hook: emit set_color_pair for a pair, orig_pair for pair zero.
-/// setaf/setab need the pair table, which cabi/color.zig owns privately.
-const ColorEmitter = struct {
+/// The color hook shared by vidputs and doupdate: emit orig_pair for pair
+/// zero, otherwise resolve the pair in cabi/color.zig's table and emit
+/// setaf/setab for its components (orig_pair first when a component is the
+/// terminal default), falling back to set_color_pair where offered.
+pub const ColorEmitter = struct {
     writer: *std.Io.Writer,
     term: ?*const Termtype,
     failed: bool = false,
 
-    fn hook(self: *ColorEmitter) vidattr_core.ColorHook {
+    pub fn hook(self: *ColorEmitter) vidattr_core.ColorHook {
         return .{ .context = self, .emit = emit };
     }
 
-    fn emit(context: ?*anyopaque, old_pair: i16, pair: i16, reverse: bool) void {
+    fn emit(context: ?*anyopaque, old_pair: i32, pair: i32, reverse: bool) void {
         _ = old_pair;
         _ = reverse;
         const self: *ColorEmitter = @ptrCast(@alignCast(context.?));
         self.emitPair(pair);
     }
 
-    fn emitPair(self: *ColorEmitter, pair: i16) void {
+    fn emitCapValue(self: *ColorEmitter, cap: []const u8, value: i32) void {
+        var values: [1]tparm_core.Value = .{.{ .number = value }};
+        tparm_core.expand(self.writer, cap, &values) catch {
+            self.failed = true;
+        };
+    }
+
+    fn emitPair(self: *ColorEmitter, pair: i32) void {
         const term = self.term orelse return;
+        const orig = stringCap(term, "op");
         if (pair == 0) {
-            if (stringCap(term, "op")) |cap| {
-                self.writer.writeAll(cap) catch {
+            if (orig) |cap| self.writer.writeAll(cap) catch {
+                self.failed = true;
+            };
+            return;
+        }
+        const setaf = stringCap(term, "setaf");
+        const setab = stringCap(term, "setab");
+        if ((setaf != null or setab != null) and color_mod.pairContentOrNull(pair) != null) {
+            const content = color_mod.pairContentOrNull(pair).?;
+            if (content.fg < 0 or content.bg < 0) {
+                if (orig) |cap| self.writer.writeAll(cap) catch {
                     self.failed = true;
                 };
+            }
+            if (content.fg >= 0) {
+                if (setaf) |cap| self.emitCapValue(cap, content.fg);
+            }
+            if (content.bg >= 0) {
+                if (setab) |cap| self.emitCapValue(cap, content.bg);
             }
             return;
         }
         const cap = stringCap(term, "scp") orelse return;
-        var values: [1]tparm_core.Value = .{.{ .number = pair }};
-        tparm_core.expand(self.writer, cap, &values) catch {
-            self.failed = true;
-        };
+        self.emitCapValue(cap, pair);
     }
 };
 
@@ -716,10 +738,40 @@ export fn mvcur(oldrow: c_int, oldcol: c_int, newrow: c_int, newcol: c_int) call
 // Key definitions
 // ---------------------------------------------------------------------------
 
-const KeyMapping = struct {
+pub const KeyMapping = struct {
     sequence: [:0]u8,
     keycode: i32,
 };
+
+/// User-defined mappings from define_key, replayed into the wgetch trie by
+/// cabi/input.zig. The generation bumps on every change so the input side
+/// rebuilds its trie instead of serving the stale one.
+pub var user_key_mappings: std.ArrayList(KeyMapping) = .empty;
+pub var user_key_generation: u32 = 0;
+
+pub fn userMappings() []const KeyMapping {
+    return user_key_mappings.items;
+}
+
+fn userRemoveBySequence(sequence: []const u8) void {
+    var index = user_key_mappings.items.len;
+    while (index > 0) {
+        index -= 1;
+        if (!std.mem.eql(u8, user_key_mappings.items[index].sequence, sequence)) continue;
+        const mapping = user_key_mappings.orderedRemove(index);
+        allocator.free(mapping.sequence);
+    }
+}
+
+fn userRemoveByCode(keycode: i32) void {
+    var index = user_key_mappings.items.len;
+    while (index > 0) {
+        index -= 1;
+        if (user_key_mappings.items[index].keycode != keycode) continue;
+        const mapping = user_key_mappings.orderedRemove(index);
+        allocator.free(mapping.sequence);
+    }
+}
 
 /// Key trie owned by this module. cabi/input.zig keeps its trie private, so
 /// this one starts from the same terminfo keys and diverges only when a
@@ -735,6 +787,9 @@ fn resetKeys() void {
     for (key_mappings.items) |mapping| allocator.free(mapping.sequence);
     key_mappings.clearRetainingCapacity();
     key_disabled.clearRetainingCapacity();
+    for (user_key_mappings.items) |mapping| allocator.free(mapping.sequence);
+    user_key_mappings.clearRetainingCapacity();
+    user_key_generation += 1;
     key_screen = null;
 }
 
@@ -796,12 +851,20 @@ export fn define_key(sequence: ?[*:0]const u8, keycode: c_int) callconv(.c) c_in
             key_mappings.append(allocator, .{ .sequence = copy, .keycode = keycode }) catch {
                 allocator.free(copy);
             };
+            userRemoveBySequence(value);
+            const user_copy = dupeZ(allocator, value) catch return OK;
+            user_key_mappings.append(allocator, .{ .sequence = user_copy, .keycode = keycode }) catch {
+                allocator.free(user_copy);
+            };
         } else {
             removeMappingsByCode(keycode);
+            userRemoveByCode(keycode);
         }
     } else if (text) |value| {
         removeMappingsBySequence(value);
+        userRemoveBySequence(value);
     }
+    user_key_generation += 1;
     return OK;
 }
 
@@ -1021,16 +1084,15 @@ export fn key_name(code: c_int) callconv(.c) ?[*:0]const u8 {
 // Miscellaneous
 // ---------------------------------------------------------------------------
 
-/// C ESCDELAY default and the one value this shim keeps.
-var escdelay_value: c_int = 1000;
-
+/// C ESCDELAY lives in data.zig's exported variable; wgetch reads it from
+/// there on every call, so direct assignments and set_escdelay agree.
 export fn get_escdelay() callconv(.c) c_int {
-    return escdelay_value;
+    return @import("data.zig").ESCDELAY;
 }
 
 export fn set_escdelay(value: c_int) callconv(.c) c_int {
     if (value < 0) return ERR;
-    escdelay_value = value;
+    @import("data.zig").ESCDELAY = value;
     return OK;
 }
 

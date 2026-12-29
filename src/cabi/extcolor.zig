@@ -146,12 +146,10 @@ fn validColor(value: c_int, colors: u32) bool {
 /// Store the default pair as pair 0. The narrow entry point accepts
 /// non-negative colors; a default component goes to the override map.
 fn setDefaultPair(fg: c_int, bg: c_int) c_int {
-    if (fg >= 0 and bg >= 0) {
-        if (init_pair(0, @intCast(fg), @intCast(bg)) != OK) return ERR;
-        _ = ext_pairs.remove(0);
-        return OK;
-    }
-    ext_pairs.put(allocator, 0, .{ .fg = fg, .bg = bg }) catch return ERR;
+    // The narrow table accepts -1 components, so pair 0 lives there and
+    // pair_content(0) agrees with extended_pair_content(0).
+    if (init_pair(0, @intCast(fg), @intCast(bg)) != OK) return ERR;
+    _ = ext_pairs.remove(0);
     return OK;
 }
 
@@ -269,6 +267,7 @@ export fn extended_color_content(c: c_int, r: ?*c_int, g: ?*c_int, b: ?*c_int) c
 
 export fn reset_color_pairs() callconv(.c) void {
     ext_pairs.clearRetainingCapacity();
+    @import("color.zig").resetPairsNarrow();
 }
 
 // ---------------------------------------------------------------------------

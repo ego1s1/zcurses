@@ -153,7 +153,7 @@ export fn wborder(
     br: chtype,
 ) callconv(.c) c_int {
     const win = windowFrom(handle) orelse return ERR;
-    box_mod.wborder(win, box_mod.ascii_acs, .{
+    box_mod.wborder(win, box_mod.default_acs, .{
         .left = ls,
         .right = rs,
         .top = ts,
@@ -1096,29 +1096,7 @@ export fn wtouchln(handle: ?*WINDOW, y: c_int, n: c_int, changed: c_int) callcon
 /// C wsyncup: mark the region a subwindow covers in every ancestor changed.
 export fn wsyncup(handle: ?*WINDOW) callconv(.c) void {
     const win = windowFrom(handle) orelse return;
-    var child = win;
-    while (child.subwindow()) |sub| {
-        const parent = sub.parent;
-        const top: usize = @intCast(sub.pary);
-        const left: i64 = sub.parx;
-        const right: i64 = left + child.maxx;
-        const parent_max: i64 = parent.maxx;
-        const last_x: i64 = @min(right, parent_max);
-        var row: usize = 0;
-        while (row <= @as(usize, @intCast(child.maxy))) : (row += 1) {
-            const parent_row = top + row;
-            if (parent_row > @as(usize, @intCast(parent.maxy))) break;
-            const target = &parent.line[parent_row];
-            if (last_x < left) continue;
-            if (target.firstchar == line.NOCHANGE or target.firstchar > left) {
-                target.firstchar = @intCast(left);
-            }
-            if (target.lastchar == line.NOCHANGE or target.lastchar < last_x) {
-                target.lastchar = @intCast(last_x);
-            }
-        }
-        child = parent;
-    }
+    win.syncUp();
 }
 
 /// C wsyncdown: touch the rows of a subwindow whose parent rows changed.
@@ -1193,19 +1171,20 @@ test "hline and vline write cells, clamp to the window and keep the cursor" {
     try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 4), win.curx);
 }
 
-test "wborder draws the ascii fallback box and corners win" {
+test "wborder draws the ACS default box and corners win" {
     const win = try window.create(std.testing.allocator, 3, 5, 0, 0, 0);
     defer window.destroy(win, std.testing.allocator);
     const handle: *WINDOW = @ptrCast(win);
 
     try std.testing.expectEqual(@as(c_int, OK), wborder(handle, 0, 0, 0, 0, 0, 0, 0, 0));
-    try std.testing.expectEqual(@as(cell.wchar_t, '+'), (try win.getCell(0, 0)).chars[0]);
-    try std.testing.expectEqual(@as(cell.wchar_t, '+'), (try win.getCell(0, 4)).chars[0]);
-    try std.testing.expectEqual(@as(cell.wchar_t, '+'), (try win.getCell(2, 0)).chars[0]);
-    try std.testing.expectEqual(@as(cell.wchar_t, '+'), (try win.getCell(2, 4)).chars[0]);
-    try std.testing.expectEqual(@as(cell.wchar_t, '-'), (try win.getCell(0, 2)).chars[0]);
-    try std.testing.expectEqual(@as(cell.wchar_t, '|'), (try win.getCell(1, 0)).chars[0]);
-    try std.testing.expectEqual(@as(cell.wchar_t, '|'), (try win.getCell(1, 4)).chars[0]);
+    // Defaults are the ACS codes (l/k/m/j corners, q hline, x vline).
+    try std.testing.expectEqual(@as(cell.wchar_t, 'l'), (try win.getCell(0, 0)).chars[0]);
+    try std.testing.expectEqual(@as(cell.wchar_t, 'k'), (try win.getCell(0, 4)).chars[0]);
+    try std.testing.expectEqual(@as(cell.wchar_t, 'm'), (try win.getCell(2, 0)).chars[0]);
+    try std.testing.expectEqual(@as(cell.wchar_t, 'j'), (try win.getCell(2, 4)).chars[0]);
+    try std.testing.expectEqual(@as(cell.wchar_t, 'q'), (try win.getCell(0, 2)).chars[0]);
+    try std.testing.expectEqual(@as(cell.wchar_t, 'x'), (try win.getCell(1, 0)).chars[0]);
+    try std.testing.expectEqual(@as(cell.wchar_t, 'x'), (try win.getCell(1, 4)).chars[0]);
     // Every row is fully dirty, as C wborder leaves it.
     for (win.line) |row| {
         try std.testing.expectEqual(@as(line.NCURSES_SIZE_T, 0), row.firstchar);

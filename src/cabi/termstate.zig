@@ -16,9 +16,9 @@
 //!
 //! Known gaps against the C library, all from merged state this module
 //! cannot reach:
-//! - cabi/lifecycle.zig keeps its own working termios copy for raw/cbreak, so
-//!   a NOFLSH change written by intrflush/qiflush is dropped when a later
-//!   raw/cbreak re-applies that copy, and reset_prog_mode cannot see mode
+//! - cabi/lifecycle.zig keeps its own working termios copy for raw/cbreak
+//!   and re-reads NOFLSH from the descriptor before applying it, so flush
+//!   control survives mode changes; reset_prog_mode still cannot see mode
 //!   changes the merged lifecycle made after the last save.
 //! - typeahead records the descriptor on the SCREEN, but the merged input
 //!   loop does not poll it yet.

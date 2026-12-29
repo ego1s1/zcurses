@@ -140,7 +140,8 @@ pub const Mode = enum { x10, sgr1006 };
 /// format is not ported, so it also keeps X10, as in a C build without
 /// EXP_XTERM_1005.
 pub fn modeFromXm(xm: ?[]const u8) Mode {
-    const string = xm orelse return .x10;
+    // No XM capability: ncurses defaults to SGR 1006 reporting.
+    const string = xm orelse return .sgr1006;
     const start = std.mem.indexOf(u8, string, "[?") orelse return .x10;
     var rest = string[start + 2 ..];
     while (rest.len > 0) {
@@ -890,7 +891,8 @@ test "modeFromXm reads the private modes after the bracket question" {
     try std.testing.expectEqual(Mode.x10, modeFromXm("\x1b[?1000%?%p1%{1}%=%th%el%;"));
     // 1005 is not ported, so it keeps the X10 default.
     try std.testing.expectEqual(Mode.x10, modeFromXm("\x1b[?1005;1000%?%p1%{1}%=%th%el%;"));
-    try std.testing.expectEqual(Mode.x10, modeFromXm(null));
+    // No XM capability at all: ncurses defaults to SGR 1006.
+    try std.testing.expectEqual(Mode.sgr1006, modeFromXm(null));
     try std.testing.expectEqual(Mode.x10, modeFromXm("no modes here"));
     // A 1006-containing longer number is not a match.
     try std.testing.expectEqual(Mode.x10, modeFromXm("\x1b[?10060%?%p1%{1}%=%th%el%;"));

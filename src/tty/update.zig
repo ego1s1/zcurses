@@ -51,6 +51,13 @@ pub const Caps = struct {
     auto_right_margin: bool = true,
     /// Options for capability strings written through tputs.
     tputs_options: tputs.Options = .{},
+    /// enter_am_mode (smam) / exit_am_mode (rmam).
+    enter_am_mode: ?[]const u8 = null,
+    exit_am_mode: ?[]const u8 = null,
+    /// Insert capabilities for the lower-right-corner fallback.
+    corner_insert: putchar.CornerInsert = .{},
+    /// acsc alternate-character-set pairs, when no full acs_map is given.
+    acs_string: ?[]const u8 = null,
 
     fn transformCaps(self: Caps) transform.Caps {
         return .{
@@ -99,6 +106,10 @@ pub fn doupdate(
         .attr_hooks = caps.attr_hooks,
         .cap_options = caps.tputs_options,
         .auto_right_margin = caps.auto_right_margin,
+        .enter_am_mode = caps.enter_am_mode,
+        .exit_am_mode = caps.exit_am_mode,
+        .corner_insert = caps.corner_insert,
+        .acs_string = caps.acs_string,
     };
     defer {
         state.cursor = em.cursor;

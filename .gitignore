@@ -1,2 +1,5 @@
 .zig-cache/
 zig-out/
+
+test/differential/.build/
+__pycache__/
