@@ -131,6 +131,9 @@ pub const Emitter = struct {
     /// C `acs_map`: alternate-character-set translations indexed by a cell's
     /// character. Null stands for C's `_acs_map == 0` (no map configured).
     acs_map: ?[]const cell.chtype = null,
+    /// Raw `acsc` pairs (code, glyph) used when no acs_map is configured.
+    /// Single-byte glyphs only; anything else leaves the character as-is.
+    acs_string: ?[]const u8 = null,
     /// enter_am_mode: restore automargin after a corner cell.
     enter_am_mode: ?[]const u8 = null,
     /// exit_am_mode: suppress automargin around a corner cell.
@@ -173,13 +176,17 @@ pub const Emitter = struct {
     }
 
     /// C `UpdateAttrs`: switch the terminal to the cell's attributes.
+    /// Extended-colour cells carry their pair in ext_color, which the
+    /// eight-bit field of attr cannot hold.
     pub fn updateAttrs(self: *Emitter, ch: cell.NCURSES_CH_T) Error!void {
-        try vidattr.vidputs(
+        const override: ?i32 = if (ch.ext_color != 0) ch.ext_color else null;
+        try vidattr.vidputsPair(
             self.writer,
             self.attr_caps,
             self.attr_options,
             &self.attr_state,
             ch.attr,
+            override,
             self.attr_hooks,
         );
     }
@@ -205,6 +212,18 @@ pub const Emitter = struct {
         // zero entry drops the attribute and keeps the original character,
         // as C does.
         if ((attrs & attr.A_ALTCHARSET) != 0) {
+            if (self.acs_map == null) {
+                if (self.acs_string) |pairs| {
+                    const code: u8 = @intCast(@min(@max(ch.chars[0], 0), 255));
+                    var i: usize = 0;
+                    while (i + 1 < pairs.len) : (i += 2) {
+                        if (pairs[i] == code and pairs[i + 1] < 0x80) {
+                            my_ch.chars[0] = pairs[i + 1];
+                            break;
+                        }
+                    }
+                }
+            }
             if (self.acs_map) |map| {
                 const index = ch.chars[0];
                 if (index >= 0 and @as(usize, @intCast(index)) < map.len) {

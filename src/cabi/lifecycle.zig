@@ -22,6 +22,7 @@ const db = @import("../tinfo/db.zig");
 const fallback = @import("../gen/fallback.zig");
 const termios = @import("../tty/termios.zig");
 const tty_screen = @import("../tty/screen.zig");
+const sigwinch = @import("../tty/sigwinch.zig");
 
 const WINDOW = cabi.WINDOW;
 const SCREEN = cabi.SCREEN;
@@ -45,7 +46,7 @@ var tty_state_screen: ?*Screen = null;
 
 /// Storage for the environment pairs handed to setup. The values borrow
 /// getenv's process-lifetime strings.
-var env_pairs: [4]db.Var = undefined;
+var env_pairs: [6]db.Var = undefined;
 
 fn processIo() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
@@ -53,7 +54,7 @@ fn processIo() std.Io {
 
 /// The variables the terminfo search list reads, through libc getenv.
 fn environment() db.Env {
-    const names = [_][*:0]const u8{ "TERM", "TERMINFO", "TERMINFO_DIRS", "HOME" };
+    const names = [_][*:0]const u8{ "TERM", "TERMINFO", "TERMINFO_DIRS", "HOME", "LINES", "COLUMNS" };
     var count: usize = 0;
     for (names) |name| {
         const value = std.c.getenv(name) orelse continue;
@@ -107,14 +108,27 @@ fn ensureTty(sp: *Screen) ?*termios.SavedTermios {
     return null;
 }
 
+/// NOFLSH is owned by the flush-control entry points (cabi/termstate.zig),
+/// which write the descriptor directly. Re-read it before applying the
+/// cached working copy so a mode change cannot silently drop it.
+fn syncNoflushFromFd(sp: *Screen) void {
+    var current: std.c.termios = undefined;
+    if (std.c.tcgetattr(sp.input_fd, &current) != 0) return;
+    if (tty_state) |*state| {
+        state.current.lflag.NOFLSH = current.lflag.NOFLSH;
+    }
+}
+
 /// Make `sp` the owner of the working termios and apply its current mode.
 fn adoptScreen(sp: *Screen) void {
     const state = ensureTty(sp) orelse return;
+    syncNoflushFromFd(sp);
     if (sp.raw) {
         state.raw();
     } else if (sp.cbreak) {
         state.cbreak();
     }
+    if (sp.raw or sp.cbreak) state.current.lflag.ECHO = false;
     termios.apply(sp.input_fd, state.current) catch {};
 }
 
@@ -124,6 +138,11 @@ fn enterCbreak(sp: *Screen) c_int {
         return ERR;
     };
     state.cbreak();
+    // The tty driver's own echo must stay off in cbreak/raw: wgetch echoes
+    // manually from the SCREEN echo flag, so leaving ECHO set echoes every
+    // key twice (and echoes at all under noecho()).
+    state.current.lflag.ECHO = false;
+    syncNoflushFromFd(sp);
     termios.apply(sp.input_fd, state.current) catch |err| {
         setErrno(err);
         return ERR;
@@ -160,13 +179,31 @@ fn speedValue(speed: std.c.speed_t) c_int {
 export fn initscr() callconv(.c) ?*WINDOW {
     const stdscr = lifecycle.initscr(allocator, processIo(), environment()) catch |err| {
         setErrno(err);
-        return null;
+        // C initscr with an unusable TERM prints its diagnostic and exits;
+        // it does not hand the caller a null screen to check.
+        switch (err) {
+            error.TermNotSet, error.InvalidName, error.NameTooLong, error.NotFound => {
+                const shown: []const u8 = blk: {
+                    const value = std.c.getenv("TERM") orelse break :blk "unknown";
+                    const text = std.mem.span(value);
+                    break :blk if (text.len == 0) "unknown" else text;
+                };
+                std.debug.print("ncurses: cannot initialize terminal type ($TERM=\"{s}\"); exiting\n", .{shown});
+                std.process.exit(1);
+            },
+            else => return null,
+        }
     };
     const sp = lifecycle.currentScreen() orelse {
         setErrno(error.NoScreen);
         return null;
     };
     adoptScreen(sp);
+    // C's setupscreen installs the SIGWINCH handler (CatchIfDefault, no
+    // SA_RESTART) so a blocking wgetch wakes with KEY_RESIZE. Done at the
+    // C ABI layer, not in core setupScreen, so unit tests that build
+    // screens never touch the process signal disposition.
+    _ = sigwinch.install();
     // C initscr leaves the terminal in cbreak mode; a call after endwin
     // resumes the screen instead of returning an exited one.
     _ = enterCbreak(sp);
@@ -189,6 +226,12 @@ export fn endwin() callconv(.c) c_int {
     var buffer: [1024]u8 = undefined;
     const file = std.Io.File{ .handle = sp.output_fd, .flags = .{ .nonblocking = false } };
     var file_writer = file.writerStreaming(processIo(), &buffer);
+    // Leave keypad mode before the alternate screen, as C's endwin does.
+    if (sp.termtype) |*term| {
+        if (term.stringBytes(fallback.caps.strings.rmkx)) |rmkx| {
+            file_writer.interface.writeAll(rmkx) catch {};
+        }
+    }
     lifecycle.endwin(&file_writer.interface, capsFor(sp)) catch |err| {
         setErrno(err);
         return ERR;
@@ -221,6 +264,7 @@ export fn newterm(
     // Like C, install the first screen; a later one waits for set_term.
     if (lifecycle.currentScreen() == null) {
         lifecycle.setCurrentScreen(sp);
+        _ = sigwinch.install();
         adoptScreen(sp);
         _ = enterCbreak(sp);
         data.publish(sp);
@@ -273,6 +317,7 @@ export fn nocbreak() callconv(.c) c_int {
         return ERR;
     };
     state.cooked();
+    syncNoflushFromFd(sp);
     termios.apply(sp.input_fd, state.current) catch |err| {
         setErrno(err);
         return ERR;
@@ -291,6 +336,8 @@ export fn raw() callconv(.c) c_int {
         return ERR;
     };
     state.raw();
+    state.current.lflag.ECHO = false;
+    syncNoflushFromFd(sp);
     termios.apply(sp.input_fd, state.current) catch |err| {
         setErrno(err);
         return ERR;
@@ -310,6 +357,7 @@ export fn noraw() callconv(.c) c_int {
         return ERR;
     };
     state.cooked();
+    syncNoflushFromFd(sp);
     termios.apply(sp.input_fd, state.current) catch |err| {
         setErrno(err);
         return ERR;
@@ -371,6 +419,7 @@ export fn halfdelay(timeout: c_int) callconv(.c) c_int {
     state.cbreak();
     state.current.cc[@backingInt(std.c.V.MIN)] = 0;
     state.current.cc[@backingInt(std.c.V.TIME)] = @intCast(timeout);
+    syncNoflushFromFd(sp);
     termios.apply(sp.input_fd, state.current) catch |err| {
         setErrno(err);
         return ERR;

@@ -220,6 +220,9 @@ pub const PairAlloc = struct {
     }
 
     fn validColor(self: *const PairAlloc, c: color_t) bool {
+        // -1 (the terminal default) is a valid pair component, matching
+        // ColorTable.validPairColor.
+        if (c == color.default_color) return true;
         if (c < 0) return false;
         return @as(u32, @intCast(c)) < self.table.color_count;
     }

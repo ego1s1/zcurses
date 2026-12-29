@@ -19,12 +19,9 @@
 //! Known gaps against the C library, all from merged APIs that are not wired:
 //! - halfdelay's tick lives in cabi/lifecycle.zig, not this context, so a
 //!   timed wgetch wait sees wtimeout/nodelay but not halfdelay.
-//! - The FIFO stores bytes, so ungetch and ungetmouse accept only byte codes
-//!   and cannot push back KEY_* values (KEY_MOUSE included).
-//! - keypad does not send the terminal's smkx/rmkx strings and mousemask does
-//!   not send the mouse enable sequence.
-//! - keypad is one flag for the process: the merged WINDOW has no
-//!   _use_keypad field, so it cannot be tracked per window.
+//! - The FIFO stores bytes; whole key codes from ungetch(KEY_*) and
+//!   KEY_MOUSE from ungetmouse ride a small cabi-side pushback queue that
+//!   readKey drains before touching the FIFO.
 //! - wenclose has no pad row offset: the merged WINDOW carries no _yoffset.
 
 const std = @import("std");
@@ -40,7 +37,11 @@ const mouse = @import("../input/mouse.zig");
 const options = @import("../input/options.zig");
 const termtype = @import("../tinfo/termtype.zig");
 const tries = @import("../input/tries.zig");
+const fallback = @import("../gen/fallback.zig");
+const resize_mod = @import("../base/resize.zig");
+const data_mod = @import("data.zig");
 const windows = @import("windows.zig");
+const terminfo_mod = @import("terminfo.zig");
 
 const WINDOW = cabi.WINDOW;
 const Screen = screen.Screen;
@@ -81,6 +82,26 @@ var trie_state: ?Trie = null;
 var mouse_state: ?MouseState = null;
 var halfdelay_state: options.HalfDelay = .{};
 var keypad_state: bool = false;
+/// Pushback for whole key codes (ungetch of KEY_* values, KEY_MOUSE from
+/// ungetmouse), which the byte FIFO cannot carry. Drained before reads.
+var key_queue: [16]i32 = undefined;
+var key_q_head: usize = 0;
+var key_q_count: usize = 0;
+
+fn pushKey(code: i32) bool {
+    if (key_q_count == key_queue.len) return false;
+    key_queue[(key_q_head + key_q_count) % key_queue.len] = code;
+    key_q_count += 1;
+    return true;
+}
+
+fn popKey() ?i32 {
+    if (key_q_count == 0) return null;
+    const code = key_queue[key_q_head];
+    key_q_head = (key_q_head + 1) % key_queue.len;
+    key_q_count -= 1;
+    return code;
+}
 var meta_state: bool = false;
 /// The screen the context is bound to; null until the first input call.
 var bound_screen: ?*Screen = null;
@@ -136,6 +157,8 @@ fn bind(sp: *Screen) void {
     mouse_state = null;
     halfdelay_state = .{};
     meta_state = false;
+    key_q_head = 0;
+    key_q_count = 0;
 }
 
 fn writeBytes(sp: *Screen, bytes: []const u8) void {
@@ -159,11 +182,75 @@ fn echoByte(ctx: *anyopaque, ch: u8) void {
     writeByte(sp, ch);
 }
 
-/// Build the key try from the screen's terminfo entry, once.
+var trie_generation: u32 = 0;
+
+/// Build the key try from the screen's terminfo entry, once per screen and
+/// once per define_key generation. The normal-mode CSI cursor sequences
+/// are added on top of the terminfo (application-mode) ones, so arrows
+/// decode whether or not the terminal honored smkx; user mappings from
+/// define_key are replayed last so they win over the built-ins.
 fn ensureTrie(sp: *Screen) void {
-    if (trie_state != null) return;
+    if (trie_state != null and trie_generation == terminfo_mod.user_key_generation) return;
+    if (trie_state) |*trie| trie.deinit();
+    trie_state = null;
+    trie_generation = terminfo_mod.user_key_generation;
     const term = if (sp.termtype) |*value| value else return;
-    trie_state = tries.initFromTermtype(allocator, term, tries.terminfo_keys) catch null;
+    var trie = tries.initFromTermtype(allocator, term, tries.terminfo_keys) catch return;
+    const csi_arrows = [_]struct { seq: []const u8, keycode: i32 }{
+        .{ .seq = "\x1b[A", .keycode = tries.KEY_UP },
+        .{ .seq = "\x1b[B", .keycode = tries.KEY_DOWN },
+        .{ .seq = "\x1b[C", .keycode = tries.KEY_RIGHT },
+        .{ .seq = "\x1b[D", .keycode = tries.KEY_LEFT },
+    };
+    for (csi_arrows) |arrow| _ = trie.insert(arrow.seq, arrow.keycode) catch {};
+    // Modified keys: ncurses synthesizes codes for ESC[1;<mod><final> and
+    // ESC[<n>;<mod>~ beyond the plain sequences (lib_keypad.c). <mod> 2 is
+    // shift (mostly the predefined KEY_S* codes), 3..7 step by one per
+    // modifier step. Values measured against system ncurses 6.4.
+    const modified = [_]struct { seq: []const u8, keycode: i32 }{
+        .{ .seq = "\x1b[1;2A", .keycode = 337 }, .{ .seq = "\x1b[1;3A", .keycode = 573 },
+        .{ .seq = "\x1b[1;4A", .keycode = 574 }, .{ .seq = "\x1b[1;5A", .keycode = 575 },
+        .{ .seq = "\x1b[1;6A", .keycode = 576 }, .{ .seq = "\x1b[1;7A", .keycode = 577 },
+        .{ .seq = "\x1b[1;2B", .keycode = 336 }, .{ .seq = "\x1b[1;3B", .keycode = 532 },
+        .{ .seq = "\x1b[1;4B", .keycode = 533 }, .{ .seq = "\x1b[1;5B", .keycode = 534 },
+        .{ .seq = "\x1b[1;6B", .keycode = 535 }, .{ .seq = "\x1b[1;7B", .keycode = 536 },
+        .{ .seq = "\x1b[1;2C", .keycode = 402 }, .{ .seq = "\x1b[1;3C", .keycode = 567 },
+        .{ .seq = "\x1b[1;4C", .keycode = 568 }, .{ .seq = "\x1b[1;5C", .keycode = 569 },
+        .{ .seq = "\x1b[1;6C", .keycode = 570 }, .{ .seq = "\x1b[1;7C", .keycode = 571 },
+        .{ .seq = "\x1b[1;2D", .keycode = 393 }, .{ .seq = "\x1b[1;3D", .keycode = 552 },
+        .{ .seq = "\x1b[1;4D", .keycode = 553 }, .{ .seq = "\x1b[1;5D", .keycode = 554 },
+        .{ .seq = "\x1b[1;6D", .keycode = 555 }, .{ .seq = "\x1b[1;7D", .keycode = 556 },
+        .{ .seq = "\x1b[1;2H", .keycode = 391 }, .{ .seq = "\x1b[1;3H", .keycode = 542 },
+        .{ .seq = "\x1b[1;4H", .keycode = 543 }, .{ .seq = "\x1b[1;5H", .keycode = 544 },
+        .{ .seq = "\x1b[1;6H", .keycode = 545 }, .{ .seq = "\x1b[1;7H", .keycode = 546 },
+        .{ .seq = "\x1b[1;2F", .keycode = 386 }, .{ .seq = "\x1b[1;3F", .keycode = 537 },
+        .{ .seq = "\x1b[1;4F", .keycode = 538 }, .{ .seq = "\x1b[1;5F", .keycode = 539 },
+        .{ .seq = "\x1b[1;6F", .keycode = 540 }, .{ .seq = "\x1b[1;7F", .keycode = 541 },
+        .{ .seq = "\x1b[2;2~", .keycode = 392 }, .{ .seq = "\x1b[2;3~", .keycode = 547 },
+        .{ .seq = "\x1b[2;4~", .keycode = 548 }, .{ .seq = "\x1b[2;5~", .keycode = 549 },
+        .{ .seq = "\x1b[2;6~", .keycode = 550 }, .{ .seq = "\x1b[2;7~", .keycode = 551 },
+        .{ .seq = "\x1b[3;2~", .keycode = 383 }, .{ .seq = "\x1b[3;3~", .keycode = 526 },
+        .{ .seq = "\x1b[3;4~", .keycode = 527 }, .{ .seq = "\x1b[3;5~", .keycode = 528 },
+        .{ .seq = "\x1b[3;6~", .keycode = 529 }, .{ .seq = "\x1b[3;7~", .keycode = 530 },
+        .{ .seq = "\x1b[5;2~", .keycode = 398 }, .{ .seq = "\x1b[5;3~", .keycode = 562 },
+        .{ .seq = "\x1b[5;4~", .keycode = 563 }, .{ .seq = "\x1b[5;5~", .keycode = 564 },
+        .{ .seq = "\x1b[5;6~", .keycode = 565 }, .{ .seq = "\x1b[5;7~", .keycode = 566 },
+        .{ .seq = "\x1b[6;2~", .keycode = 396 }, .{ .seq = "\x1b[6;3~", .keycode = 557 },
+        .{ .seq = "\x1b[6;4~", .keycode = 558 }, .{ .seq = "\x1b[6;5~", .keycode = 559 },
+        .{ .seq = "\x1b[6;6~", .keycode = 560 }, .{ .seq = "\x1b[6;7~", .keycode = 561 },
+    };
+    for (modified) |entry| _ = trie.insert(entry.seq, entry.keycode) catch {};
+    for (terminfo_mod.userMappings()) |mapping| {
+        _ = trie.insert(mapping.sequence, mapping.keycode) catch {};
+    }
+    trie_state = trie;
+}
+
+/// Emit the keypad mode string (smkx on, rmkx off) for `sp`, if it has one.
+fn emitKeypadMode(sp: *Screen, on: bool) void {
+    const term = if (sp.termtype) |*value| value else return;
+    const cap = term.stringBytes(if (on) fallback.caps.strings.smkx else fallback.caps.strings.rmkx) orelse return;
+    writeBytes(sp, cap);
 }
 
 /// One extended terminfo string by capability name, or null when the entry
@@ -204,6 +291,21 @@ fn refreshWindow(ctx: *anyopaque) void {
     windows.refreshBeforeInput(win);
 }
 
+/// Deferred SIGWINCH work for wgetch: the pending flag itself is owned by
+/// the getch core's checkResize; this apply re-queries the window size and
+/// resizes the screen (and the LINES/COLUMNS globals) to match.
+fn resizePending(ctx: *anyopaque) bool {
+    _ = ctx;
+    return false;
+}
+
+fn resizeApply(ctx: *anyopaque) void {
+    const sp: *Screen = @ptrCast(@alignCast(ctx));
+    const size = resize_mod.terminalSize(sp.output_fd) orelse return;
+    resize_mod.resizeterm(sp, size.lines, size.columns) catch return;
+    data_mod.publish(sp);
+}
+
 /// Assemble the merged Input for one read. Echo is left to the merged
 /// finish() check of SCREEN._echo, except for pads, which C never echoes.
 fn inputFor(sp: *Screen, win: *Window) Input {
@@ -216,16 +318,19 @@ fn inputFor(sp: *Screen, win: *Window) Input {
         .halfdelay = halfdelay_state,
         .refresh = getch_core.Refresh{ .ctx = win, .refreshFn = refreshWindow },
         .echo = if (is_pad) null else EchoSink{ .ctx = sp, .writeFn = echoByte },
-        .keypad = keypad_state,
+        .keypad = win.use_keypad,
         .trie = if (trie_state) |*trie| trie else null,
         .mouse = if (mouse_state) |*state| state else null,
+        .resize = .{ .ctx = sp, .pendingFn = resizePending, .applyFn = resizeApply },
+        .escdelay = data_mod.ESCDELAY,
     };
 }
 
 /// One wgetch read mapped to the C return convention: ERR for every merged
 /// error, then the 8th-bit strip C does when meta is off.
 fn readKey(sp: *Screen, win: *Window, echo: bool) c_int {
-    if (keypad_state) ensureTrie(sp);
+    if (popKey()) |code| return filteredKey(code);
+    if (win.use_keypad) ensureTrie(sp);
     var input = inputFor(sp, win);
     if (!echo) input.echo = null;
     const code = getch_core.wgetch(&input) catch return ERR;
@@ -311,8 +416,9 @@ export fn getch() callconv(.c) c_int {
 export fn ungetch(ch: c_int) callconv(.c) c_int {
     const sp = lifecycle.currentScreen() orelse return ERR;
     bind(sp);
-    // The merged FIFO holds bytes; C also queues function key codes.
-    if (ch < 0 or ch > 0xff) return ERR;
+    // Whole key codes bypass the byte FIFO, as C's queue allows.
+    if (ch > 0xff) return if (pushKey(ch)) OK else ERR;
+    if (ch < 0) return ERR;
     return if (fifo_state.ungetch(@intCast(ch))) OK else ERR;
 }
 
@@ -357,7 +463,13 @@ export fn getstr(str: ?[*]u8) callconv(.c) c_int {
 }
 
 export fn keypad(win: ?*WINDOW, flag: bool) callconv(.c) c_int {
-    _ = windowFrom(win) orelse return ERR;
+    const w = windowFrom(win) orelse return ERR;
+    // Keypad state is per window (C _use_keypad); the terminal mode string
+    // follows the transition of the window being addressed.
+    if (flag != w.use_keypad) {
+        if (lifecycle.currentScreen()) |sp| emitKeypadMode(sp, flag);
+    }
+    w.use_keypad = flag;
     keypad_state = flag;
     if (flag) {
         if (lifecycle.currentScreen()) |sp| {
@@ -415,6 +527,15 @@ export fn mousemask(newmask: cabi.mmask_t, oldmask: ?*cabi.mmask_t) callconv(.c)
     const state = ensureMouse(sp);
     const previous = state.mousemask(@intCast(newmask));
     if (oldmask) |out| out.* = @intCast(previous);
+    // Tell the terminal about the new reporting state, as C's
+    // _nc_mouse_init does: SGR 1006 combined with 1000, or 1000 alone
+    // for the X10 format.
+    const on = state.mask != 0;
+    const seq: []const u8 = switch (state.decoder.mode) {
+        .sgr1006 => if (on) "\x1b[?1006;1000h" else "\x1b[?1006;1000l",
+        .x10 => if (on) "\x1b[?1000h" else "\x1b[?1000l",
+    };
+    if (on != (previous != 0)) writeBytes(sp, seq);
     return @intCast(state.mask);
 }
 
@@ -445,6 +566,7 @@ export fn ungetmouse(event: ?*MEVENT) callconv(.c) c_int {
     const source = event orelse return ERR;
     bind(sp);
     const state = ensureMouse(sp);
+    if (!pushKey(tries.KEY_MOUSE)) return ERR;
     const queued = state.ungetmouse(.{
         .id = source.id,
         .x = source.x,
@@ -453,7 +575,6 @@ export fn ungetmouse(event: ?*MEVENT) callconv(.c) c_int {
         .bstate = @intCast(source.bstate),
     });
     if (!queued) return ERR;
-    // C also ungetches KEY_MOUSE; the merged FIFO cannot carry key codes.
     return OK;
 }
 

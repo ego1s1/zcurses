@@ -171,6 +171,9 @@ pub const Options = struct {
 /// Caller-owned attribute word (C `_nc_prescreen.previous_attr`).
 pub const State = struct {
     previous_attr: chtype = A_NORMAL,
+    /// Extended pair emitted by the last call when it overrode the
+    /// eight-bit colour field; -1 when the field itself was authoritative.
+    previous_ext_pair: i32 = -1,
 };
 
 /// Receives color-pair changes. Resolving a pair and emitting `setaf`/`setab`
@@ -181,8 +184,8 @@ pub const ColorHook = struct {
     /// `emit(context, old_pair, pair, reverse)`.
     emit: ?*const fn (
         context: ?*anyopaque,
-        old_pair: i16,
-        pair: i16,
+        old_pair: i32,
+        pair: i32,
         reverse: bool,
     ) void = null,
 };
@@ -205,6 +208,21 @@ pub fn vidputs(
     options: Options,
     state: *State,
     newmode_in: chtype,
+    hooks: Hooks,
+) Error!void {
+    return vidputsPair(writer, caps, options, state, newmode_in, null, hooks);
+}
+
+/// `vidputs` with an explicit colour pair that may not fit the eight-bit
+/// field of `newmode` (extended pairs). The field's clamped bits are only
+/// bookkeeping; the override is authoritative for emission.
+pub fn vidputsPair(
+    writer: *std.Io.Writer,
+    caps: VidCaps,
+    options: Options,
+    state: *State,
+    newmode_in: chtype,
+    pair_override: ?i32,
     hooks: Hooks,
 ) Error!void {
     var newmode = newmode_in & A_ATTRIBUTES;
@@ -247,16 +265,18 @@ pub fn vidputs(
         newmode &= ~mask;
     }
 
-    if (newmode == previous) return;
+    if (newmode == previous and pair_override == null) return;
+    if (newmode == previous and pair_override != null and state.previous_ext_pair == pair_override.?) return;
 
-    const pair: u8 = pairNumber(newmode);
+    const pair: i32 = pair_override orelse @as(i32, pairNumber(newmode));
+    const old_pair: i32 = if (state.previous_ext_pair >= 0) state.previous_ext_pair else @as(i32, pairNumber(previous));
 
     if (reverse) newmode &= ~A_REVERSE;
 
     var turn_off: attr_t = (~newmode & previous) & all_but_color;
     var turn_on: attr_t = (newmode & ~(previous & tparm_attr)) & all_but_color;
 
-    setColorsIf(options, hooks.color, previous, pair, reverse, pair == 0 and !options.fix_pair0);
+    setColorsIf(options, hooks.color, previous, old_pair, pair, reverse, pair == 0 and !options.fix_pair0);
 
     if (newmode == A_NORMAL) {
         if ((previous & A_ALTCHARSET) != 0) {
@@ -278,7 +298,7 @@ pub fn vidputs(
             }
             previous &= all_but_color;
         }
-        setColorsIf(options, hooks.color, previous, pair, reverse, pair != 0 or options.fix_pair0);
+        setColorsIf(options, hooks.color, previous, old_pair, pair, reverse, pair != 0 or options.fix_pair0);
     } else if (caps.set_attributes) |sgr| {
         const expand = hooks.expand orelse return error.MissingExpander;
         if (turn_on != 0 or turn_off != 0) {
@@ -303,7 +323,7 @@ pub fn vidputs(
                 try turnOff(writer, &turn_off, A_ITALIC, caps.exit_italics_mode);
             }
         }
-        setColorsIf(options, hooks.color, previous, pair, reverse, pair != 0 or options.fix_pair0);
+        setColorsIf(options, hooks.color, previous, old_pair, pair, reverse, pair != 0 or options.fix_pair0);
     } else {
         try turnOff(writer, &turn_off, A_ALTCHARSET, caps.exit_alt_charset_mode);
         if (options.use_rmul)
@@ -319,7 +339,7 @@ pub fn vidputs(
                 previous &= all_but_color;
             }
         }
-        setColorsIf(options, hooks.color, previous, pair, reverse, pair != 0 or options.fix_pair0);
+        setColorsIf(options, hooks.color, previous, old_pair, pair, reverse, pair != 0 or options.fix_pair0);
 
         try turnOn(writer, turn_on, A_ALTCHARSET, caps.enter_alt_charset_mode);
         try turnOn(writer, turn_on, A_BLINK, caps.enter_blink_mode);
@@ -343,6 +363,7 @@ pub fn vidputs(
     if (reverse) newmode |= A_REVERSE;
 
     state.previous_attr = newmode;
+    state.previous_ext_pair = pair_override orelse -1;
 }
 
 /// C `SetColorsIf`: ask the color hook only when the pair or reverse state
@@ -351,18 +372,18 @@ fn setColorsIf(
     options: Options,
     color: ColorHook,
     previous: chtype,
-    pair: u8,
+    old_pair: i32,
+    pair: i32,
     reverse: bool,
     why: bool,
 ) void {
     if (!options.color_on or !why) return;
-    const old_pair = pairNumber(previous);
     if (pair != old_pair or
         (options.fix_pair0 and pair == 0) or
         (reverse != ((previous & A_REVERSE) != 0)))
     {
         if (color.emit) |emit| {
-            emit(color.context, @intCast(old_pair), @intCast(pair), reverse);
+            emit(color.context, old_pair, pair, reverse);
         }
     }
 }
@@ -404,11 +425,11 @@ fn colorPair(pair: u8) chtype {
 /// Records color hook calls.
 const Recorder = struct {
     calls: usize = 0,
-    old_pair: i16 = -1,
-    pair: i16 = -1,
+    old_pair: i32 = -1,
+    pair: i32 = -1,
     reverse: bool = false,
 
-    fn emit(context: ?*anyopaque, old_pair: i16, pair: i16, reverse: bool) void {
+    fn emit(context: ?*anyopaque, old_pair: i32, pair: i32, reverse: bool) void {
         const self: *Recorder = @ptrCast(@alignCast(context.?));
         self.calls += 1;
         self.old_pair = old_pair;
@@ -485,8 +506,8 @@ test "color pair change calls the color hook once" {
     try h.run(.{}, .{}, colorPair(2), .{ .color = recorder.hook() });
     try testing.expectEqual(@as(usize, 0), h.bytes().len);
     try testing.expectEqual(@as(usize, 1), recorder.calls);
-    try testing.expectEqual(@as(i16, 1), recorder.old_pair);
-    try testing.expectEqual(@as(i16, 2), recorder.pair);
+    try testing.expectEqual(@as(i32, 1), recorder.old_pair);
+    try testing.expectEqual(@as(i32, 2), recorder.pair);
     try testing.expect(!recorder.reverse);
     try testing.expectEqual(colorPair(2), h.state.previous_attr);
 }

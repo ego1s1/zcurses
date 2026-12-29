@@ -65,9 +65,12 @@ pub fn listEntriesConfig(
             .dir => |path| path,
             .quickdump => continue,
         };
-        if (!options.all and db_index > 0) break;
-        try collectDir(allocator, io, dir, db_index, &entries);
-        db_index += 1;
+        // Without -a, C toe stops after the first database that exists;
+        // a missing directory (the usual macOS first entry) is skipped.
+        if (try collectDir(allocator, io, dir, db_index, &entries)) {
+            db_index += 1;
+            if (!options.all) break;
+        }
     }
 
     std.mem.sort(Entry, entries.items, {}, lessThan);
@@ -88,18 +91,18 @@ fn collectDir(
     path: []const u8,
     db_index: usize,
     entries: *std.ArrayList(Entry),
-) ListError!void {
-    var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return;
+) ListError!bool {
+    var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return false;
     defer dir.close(io);
 
     var subdirs = dir.iterate();
-    while (subdirs.next(io) catch return) |subdir| {
+    while (subdirs.next(io) catch return true) |subdir| {
         if (isDotName(subdir.name)) continue;
         var leaf_dir = dir.openDir(io, subdir.name, .{ .iterate = true }) catch continue;
         defer leaf_dir.close(io);
 
         var leaves = leaf_dir.iterate();
-        while (leaves.next(io) catch return) |leaf| {
+        while (leaves.next(io) catch return true) |leaf| {
             if (isDotName(leaf.name)) continue;
             switch (leaf.kind) {
                 .file, .sym_link => {},
@@ -122,6 +125,7 @@ fn collectDir(
             };
         }
     }
+    return true;
 }
 
 fn isDotName(name: []const u8) bool {

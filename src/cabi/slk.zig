@@ -32,6 +32,7 @@ const fallback = @import("../gen/fallback.zig");
 const setup = @import("../tinfo/setup.zig");
 const slk = @import("../tty/slk.zig");
 const update = @import("../tty/update.zig");
+const terminfo_mod = @import("terminfo.zig");
 
 const Screen = screen.Screen;
 const Window = window.Window;
@@ -81,6 +82,14 @@ fn capIndices() lifecycle.CapsIndices {
             .cuf1 = fallback.caps.strings.cuf1,
             .cuu1 = fallback.caps.strings.cuu1,
         },
+        .attr = terminfo_mod.attribute_indices,
+        .enter_am_mode = terminfo_mod.capIndex("smam", .string),
+        .exit_am_mode = terminfo_mod.capIndex("rmam", .string),
+        .parm_ich = terminfo_mod.capIndex("ich", .string),
+        .enter_insert_mode = terminfo_mod.capIndex("smir", .string),
+        .exit_insert_mode = terminfo_mod.capIndex("rmir", .string),
+        .insert_character = terminfo_mod.capIndex("ich1", .string),
+        .acsc = terminfo_mod.capIndex("acsc", .string),
         .clear_screen = fallback.caps.strings.clear,
         .clr_eos = fallback.caps.strings.ed,
         .clr_eol = fallback.caps.strings.el,
@@ -96,13 +105,23 @@ fn updateCaps(sp: *Screen) ?update.Caps {
 /// Run doupdate on the current screen's output descriptor.
 fn flush() c_int {
     const sp = lifecycle.currentScreen() orelse return ERR;
-    const caps = updateCaps(sp) orelse return ERR;
+    var caps = updateCaps(sp) orelse return ERR;
 
     var buffer: [4096]u8 = undefined;
     const file = std.Io.File{ .handle = sp.output_fd, .flags = .{ .nonblocking = false } };
     var file_writer = file.writerStreaming(processIo(), &buffer);
 
+    var colors = terminfo_mod.ColorEmitter{
+        .writer = &file_writer.interface,
+        .term = if (sp.termtype) |*value| value else null,
+    };
+    caps.attr_hooks = .{
+        .color = colors.hook(),
+        .expand = terminfo_mod.expandVidAttributes,
+    };
+
     update.doupdate(&file_writer.interface, sp, caps, .{}, &update_state) catch return ERR;
+    if (colors.failed) return ERR;
     file_writer.interface.flush() catch return ERR;
     return OK;
 }
@@ -111,8 +130,35 @@ fn flush() c_int {
 // Initialization and labels
 // ---------------------------------------------------------------------------
 
+fn ripoffHook(win: *Window, miny: c_int) callconv(.c) c_int {
+    _ = win;
+    _ = miny;
+    return OK;
+}
+
+/// Steal the label lines from the bottom of the screen so they are not part
+/// of stdscr, as C's slk_init does through ripoffline. Before initscr the
+/// request is queued for setupScreen; after it, stdscr shrinks now.
+fn stealLabelLines(lines: usize) void {
+    const count: c_int = @intCast(lines);
+    const sp = lifecycle.currentScreen() orelse {
+        _ = lifecycle.ripoffline(-count, ripoffHook);
+        return;
+    };
+    if (sp.lines <= lines) return;
+    const stdscr = sp.stdscr orelse return;
+    if (stdscr.height() <= lines) return;
+    const y = sp.lines - lines;
+    _ = sp.newWindow(lines, sp.columns, @intCast(y), 0) catch return;
+    const shrunk = sp.newWindow(stdscr.height() - lines, sp.columns, 0, 0) catch return;
+    sp.stdscr = shrunk;
+    sp.delwin(stdscr) catch {};
+}
+
 export fn slk_init(format: c_int) callconv(.c) c_int {
-    return state().init(format);
+    const result = state().init(format);
+    if (result == OK) stealLabelLines(state().lines());
+    return result;
 }
 
 export fn slk_set(index: c_int, str: ?[*:0]const u8, justification: c_int) callconv(.c) c_int {

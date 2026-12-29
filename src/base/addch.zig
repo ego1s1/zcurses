@@ -7,10 +7,10 @@
 //! (CHANGED_CELL, CHANGED_RANGE, CHANGED_TO_EOL). No terminal output happens
 //! here; doupdate consumes the dirty ranges later.
 //!
-//! The merged WINDOW does not carry the C background cell, attribute word or
-//! color field yet. A freshly made window has A_NORMAL attributes, a blank
-//! background and pair 0, which is exactly what this module assumes:
-//! render() is an identity under those defaults and fills use blankCell().
+//! The merged WINDOW carries the C attribute word and color pair
+//! (Window.attrs / Window.pair); render() merges them into each new cell
+//! like C's render_char. A freshly made window has A_NORMAL attributes and
+//! pair 0, under which render() is an identity. Fills still use blankCell().
 //!
 //! wadd_wch takes a cchar_t cell and a width policy (C `_nc_wacs_width`), so a
 //! wide character is stored as a base cell plus tagged continuation cells and
@@ -113,12 +113,18 @@ pub fn cellFromCh(ch: chtype) cell.NCURSES_CH_T {
     return result;
 }
 
-/// C render_char for a default window. WINDOW_ATTRS, _nc_bkgd and _color are
-/// not on the merged WINDOW yet; with A_NORMAL attributes, a blank background
-/// and pair 0 every branch of render_char leaves the cell unchanged.
+/// C render_char: merge the window's current attributes and color pair into
+/// the cell. Flag bits from WINDOW_ATTRS always apply; the pair applies
+/// only when the cell carries none of its own. The background character is
+/// not substituted here (wbkgd/wbkgdset manage it in cabi/misc.zig).
 pub fn render(win: *const window.Window, ch: cell.NCURSES_CH_T) cell.NCURSES_CH_T {
-    _ = win;
-    return ch;
+    var result = ch;
+    result.attr |= win.attrs & attr.flag_mask;
+    if (getPair(result) == 0) {
+        const win_pair: i32 = if (win.pair != 0) win.pair else @intCast(attr.PairNumber(win.attrs));
+        if (win_pair != 0) setPair(&result, win_pair);
+    }
+    return result;
 }
 
 fn positionLegal(win: *const window.Window) bool {
@@ -413,17 +419,25 @@ fn addNewline(win: *window.Window) AddError!void {
     win.flags &= ~window.WRAPPED;
 }
 
-/// C waddch: convert the chtype to a cell and add it. The _nc_synchook call
-/// emits nothing until the terminal layer lands, so this is a buffer edit only.
+/// C _nc_synchook: with syncok on, edits are mirrored into every ancestor
+/// as changed ranges (wsyncup), so a parent refresh repaints them.
+fn synchook(win: *window.Window) void {
+    if (win.syncok) win.syncUp();
+}
+
+/// C waddch: convert the chtype to a cell and add it, then run the sync
+/// hook like C's waddch_nosync does on exit.
 pub fn waddch(win: *window.Window, ch: chtype) AddError!void {
-    return waddchNosync(win, cellFromCh(ch));
+    try waddchNosync(win, cellFromCh(ch));
+    synchook(win);
 }
 
 /// C wadd_wch: add a cchar_t cell, using `width` for its display width.
 /// A wide character is stored as a base cell and tagged continuation cells;
 /// a zero-width character is appended to the preceding spacing cell.
 pub fn waddWch(win: *window.Window, ch: cell.NCURSES_CH_T, width: WidthFn) AddError!void {
-    return waddchNosyncWidth(win, ch, width);
+    try waddchNosyncWidth(win, ch, width);
+    synchook(win);
 }
 
 /// C waddnstr: add at most `n` bytes (all when negative), stopping at the
@@ -438,6 +452,7 @@ pub fn waddnstr(win: *window.Window, str: []const u8, n: i32) AddError!void {
         ch.chars[0] = byte; // SetChar(ch, byte, A_NORMAL)
         try waddchNosync(win, ch);
     }
+    synchook(win);
 }
 
 /// C waddstr: waddnstr with no limit.

@@ -30,6 +30,7 @@ const window = @import("../core/window.zig");
 const fallback = @import("../gen/fallback.zig");
 const putchar = @import("../tty/putchar.zig");
 const update = @import("../tty/update.zig");
+const terminfo_mod = @import("terminfo.zig");
 
 const WINDOW = cabi.WINDOW;
 const Screen = screen.Screen;
@@ -136,6 +137,9 @@ export fn dupwin(handle: ?*WINDOW) callconv(.c) ?*WINDOW {
     const copy = sp.newWindow(source.height(), source.width(), source.begy, source.begx) catch return null;
     copy.cury = source.cury;
     copy.curx = source.curx;
+    copy.attrs = source.attrs;
+    copy.pair = source.pair;
+    copy.background = source.background;
     copy.flags = source.flags;
     copy.scroll_ok = source.scroll_ok;
     copy.delay = source.delay;
@@ -162,22 +166,35 @@ export fn mvwin(handle: ?*WINDOW, y: c_int, x: c_int) callconv(.c) c_int {
 
 fn addAt(win: *Window, y: c_int, x: c_int, ch: chtype) c_int {
     ops.wmove(win, y, x) catch return ERR;
-    return okOrErr(addch_mod.waddch(win, ch));
+    const rc = okOrErr(addch_mod.waddch(win, ch));
+    immedRefresh(win);
+    return rc;
 }
 
 fn addStrAt(win: *Window, y: c_int, x: c_int, text: []const u8, limit: c_int) c_int {
     ops.wmove(win, y, x) catch return ERR;
-    return okOrErr(addch_mod.waddnstr(win, text, limit));
+    const rc = okOrErr(addch_mod.waddnstr(win, text, limit));
+    immedRefresh(win);
+    return rc;
+}
+
+/// C immedok: every content change refreshes the window immediately.
+fn immedRefresh(win: *Window) void {
+    if (win.immedok) _ = wrefresh(windowHandle(win));
 }
 
 export fn waddch(handle: ?*WINDOW, ch: chtype) callconv(.c) c_int {
     const win = windowFrom(handle) orelse return ERR;
-    return okOrErr(addch_mod.waddch(win, ch));
+    const rc = okOrErr(addch_mod.waddch(win, ch));
+    immedRefresh(win);
+    return rc;
 }
 
 export fn addch(ch: chtype) callconv(.c) c_int {
     const win = stdscrWindow() orelse return ERR;
-    return okOrErr(addch_mod.waddch(win, ch));
+    const rc = okOrErr(addch_mod.waddch(win, ch));
+    immedRefresh(win);
+    return rc;
 }
 
 export fn mvwaddch(handle: ?*WINDOW, y: c_int, x: c_int, ch: chtype) callconv(.c) c_int {
@@ -193,7 +210,9 @@ export fn mvaddch(y: c_int, x: c_int, ch: chtype) callconv(.c) c_int {
 export fn waddnstr(handle: ?*WINDOW, str: ?[*:0]const u8, n: c_int) callconv(.c) c_int {
     const win = windowFrom(handle) orelse return ERR;
     const text = textOf(str) orelse return ERR;
-    return okOrErr(addch_mod.waddnstr(win, text, n));
+    const rc = okOrErr(addch_mod.waddnstr(win, text, n));
+    immedRefresh(win);
+    return rc;
 }
 
 export fn waddstr(handle: ?*WINDOW, str: ?[*:0]const u8) callconv(.c) c_int {
@@ -219,7 +238,9 @@ export fn mvwaddstr(handle: ?*WINDOW, y: c_int, x: c_int, str: ?[*:0]const u8) c
 export fn addnstr(str: ?[*:0]const u8, n: c_int) callconv(.c) c_int {
     const win = stdscrWindow() orelse return ERR;
     const text = textOf(str) orelse return ERR;
-    return okOrErr(addch_mod.waddnstr(win, text, n));
+    const rc = okOrErr(addch_mod.waddnstr(win, text, n));
+    immedRefresh(win);
+    return rc;
 }
 
 export fn addstr(str: ?[*:0]const u8) callconv(.c) c_int {
@@ -473,6 +494,14 @@ fn capIndices() lifecycle.CapsIndices {
             .cuf1 = fallback.caps.strings.cuf1,
             .cuu1 = fallback.caps.strings.cuu1,
         },
+        .attr = terminfo_mod.attribute_indices,
+        .enter_am_mode = terminfo_mod.capIndex("smam", .string),
+        .exit_am_mode = terminfo_mod.capIndex("rmam", .string),
+        .parm_ich = terminfo_mod.capIndex("ich", .string),
+        .enter_insert_mode = terminfo_mod.capIndex("smir", .string),
+        .exit_insert_mode = terminfo_mod.capIndex("rmir", .string),
+        .insert_character = terminfo_mod.capIndex("ich1", .string),
+        .acsc = terminfo_mod.capIndex("acsc", .string),
         .clear_screen = fallback.caps.strings.clear,
         .clr_eos = fallback.caps.strings.ed,
         .clr_eol = fallback.caps.strings.el,
@@ -577,11 +606,20 @@ export fn wnoutrefresh(handle: ?*WINDOW) callconv(.c) c_int {
 
 export fn doupdate() callconv(.c) c_int {
     const sp = lifecycle.currentScreen() orelse return ERR;
-    const caps = updateCaps(sp) orelse return ERR;
+    var caps = updateCaps(sp) orelse return ERR;
 
     var buffer: [4096]u8 = undefined;
     const file = std.Io.File{ .handle = sp.output_fd, .flags = .{ .nonblocking = false } };
     var file_writer = file.writerStreaming(processIo(), &buffer);
+
+    var colors = terminfo_mod.ColorEmitter{
+        .writer = &file_writer.interface,
+        .term = if (sp.termtype) |*value| value else null,
+    };
+    caps.attr_hooks = .{
+        .color = colors.hook(),
+        .expand = terminfo_mod.expandVidAttributes,
+    };
 
     const leave = if (sp.newscr) |newscr| newscr.flags & LEAVE_OK != 0 else false;
     update.doupdate(
@@ -591,6 +629,7 @@ export fn doupdate() callconv(.c) c_int {
         .{ .leaveok = leave },
         &update_state,
     ) catch return ERR;
+    if (colors.failed) return ERR;
     file_writer.interface.flush() catch return ERR;
     return OK;
 }
