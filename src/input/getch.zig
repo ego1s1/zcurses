@@ -26,7 +26,17 @@ pub const KEY_BACKSPACE: i32 = tries.KEY_BACKSPACE;
 pub const ESCDELAY: i32 = 1000;
 
 /// A source failure: a read error or a non-blocking descriptor.
-pub const ReadError = error{ ReadFailed, WouldBlock };
+/// `Interrupted` is EINTR: std.posix.read/poll retry it internally, which
+/// would swallow SIGWINCH forever, so the fd source below uses raw calls
+/// and surfaces it; checkResize turns it into KEY_RESIZE.
+pub const ReadError = error{ ReadFailed, WouldBlock, Interrupted };
+
+extern "c" fn read(fd: std.posix.fd_t, buf: [*]u8, count: usize) isize;
+extern "c" fn poll(fds: [*]std.posix.pollfd, nfds: std.posix.nfds_t, timeout: c_int) c_int;
+
+fn errnoIs(comptime err: anytype) bool {
+    return std.c._errno().* == @as(c_int, @intFromEnum(err));
+}
 
 /// One byte of input, or null at end of file.
 pub const ReadByteFn = *const fn (ctx: *anyopaque) ReadError!?u8;
@@ -69,10 +79,14 @@ pub const FdSource = struct {
     fn readFdByte(ctx: *anyopaque) ReadError!?u8 {
         const self: *const FdSource = @ptrCast(@alignCast(ctx));
         var byte: [1]u8 = undefined;
-        const count = std.posix.read(self.fd, &byte) catch |err| switch (err) {
-            error.WouldBlock => return error.WouldBlock,
-            else => return error.ReadFailed,
-        };
+        // Raw read, not std.posix.read: the std wrapper retries EINTR,
+        // which would hide SIGWINCH from checkResize forever.
+        const count = read(self.fd, &byte, 1);
+        if (count < 0) {
+            if (errnoIs(std.c.E.INTR)) return error.Interrupted;
+            if (errnoIs(std.c.E.AGAIN)) return error.WouldBlock;
+            return error.ReadFailed;
+        }
         if (count == 0) return null;
         return byte[0];
     }
@@ -86,7 +100,12 @@ pub const FdSource = struct {
             .events = std.posix.POLL.IN,
             .revents = 0,
         }};
-        const ready = std.posix.poll(&fds, timeout_ms) catch return error.ReadFailed;
+        // Raw poll for the same EINTR reason as readFdByte.
+        const ready = poll(&fds, 1, timeout_ms);
+        if (ready < 0) {
+            if (errnoIs(std.c.E.INTR)) return error.Interrupted;
+            return error.ReadFailed;
+        }
         return ready != 0;
     }
 };
