@@ -280,6 +280,10 @@ fn wattrOn(win: *Window, at: attr_t) c_int {
 
 fn wattrOff(win: *Window, at: attr_t) c_int {
     win.attrs &= ~(at & attr.A_ATTRIBUTES);
+    // Turning the selected pair's bits off deselects the pair too, so a
+    // balanced attron/attroff pair leaves the window rendition clean.
+    const p: i32 = attr.PairNumber(at);
+    if ((at & attr.A_COLOR) != 0 and (p == win.pair or p == 0)) win.pair = 0;
     return OK;
 }
 
