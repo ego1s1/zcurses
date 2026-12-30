@@ -14,6 +14,7 @@ const cell = @import("../core/cell.zig");
 const line = @import("../core/line.zig");
 const screen = @import("../core/screen.zig");
 const window = @import("../core/window.zig");
+const ops = @import("ops.zig");
 
 /// C ERR cases of wresize plus the allocator failure.
 pub const ResizeError = std.mem.Allocator.Error || error{
@@ -210,6 +211,11 @@ pub fn resizeterm(sp: *screen.Screen, new_lines: usize, new_columns: usize) Resi
     }
     sp.lines = new_lines;
     sp.columns = new_columns;
+    // The physical terminal rearranged its grid without asking us (rows
+    // cropped or padded at its own anchor), so curscr no longer mirrors
+    // it cell for cell. Force the next doupdate down the clear-and-
+    // repaint path, as C's resizeterm leaves curscr->_clear set.
+    if (sp.curscr) |curscr| curscr.flags |= ops.CLEAR;
 }
 
 /// C _nc_get_screensize: read the kernel's window size for `fd` through
