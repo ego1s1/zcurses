@@ -22,6 +22,7 @@ const cchar = @import("../core/cchar.zig");
 const cell = @import("../core/cell.zig");
 const line = @import("../core/line.zig");
 const window = @import("../core/window.zig");
+const mb = @import("../core/mb.zig");
 const ops = @import("ops.zig");
 
 pub const chtype = cell.chtype;
@@ -440,17 +441,57 @@ pub fn waddWch(win: *window.Window, ch: cell.NCURSES_CH_T, width: WidthFn) AddEr
     synchook(win);
 }
 
+/// Display width for narrow-string codepoints: the stand-in policy the
+/// form driver uses (combining marks zero, East Asian wide two, else one)
+/// until a real wcwidth port lands.
+fn strWidth(wc: cell.wchar_t) c_int {
+    const cp = std.math.cast(u21, wc) orelse return 1;
+    if ((cp >= 0x0300 and cp <= 0x036F) or (cp >= 0x200B and cp <= 0x200F) or
+        (cp >= 0xFE00 and cp <= 0xFE0F) or (cp >= 0xFE20 and cp <= 0xFE2F))
+        return 0;
+    if ((cp >= 0x1100 and cp <= 0x115F) or (cp >= 0x2E80 and cp <= 0xA4CF) or
+        (cp >= 0xAC00 and cp <= 0xD7A3) or (cp >= 0xF900 and cp <= 0xFAFF) or
+        (cp >= 0xFE30 and cp <= 0xFE4F) or (cp >= 0xFF00 and cp <= 0xFF60) or
+        (cp >= 0xFFE0 and cp <= 0xFFE6) or (cp >= 0x20000 and cp <= 0x3FFFD))
+        return 2;
+    return 1;
+}
+
 /// C waddnstr: add at most `n` bytes (all when negative), stopping at the
-/// first add failure. At the lower-right corner the corner cell is written and
-/// the next byte is not, matching C.
+/// first add failure. Multibyte sequences decode to wide cells, as in C's
+/// wide build; an invalid byte is stored as a single-byte cell. At the
+/// lower-right corner the corner cell is written and the next byte is not,
+/// matching C.
 pub fn waddnstr(win: *window.Window, str: []const u8, n: i32) AddError!void {
     var left: usize = if (n < 0) std.math.maxInt(usize) else @intCast(n);
-    for (str) |byte| {
-        if (byte == 0 or left == 0) break;
-        left -= 1;
+    var i: usize = 0;
+    while (i < str.len and left > 0) {
+        const byte = str[i];
+        if (byte == 0) break;
+        if (byte < 0x80) {
+            left -= 1;
+            var ch = line.blankCell();
+            ch.chars[0] = byte; // SetChar(ch, byte, A_NORMAL)
+            try waddchNosync(win, ch);
+            i += 1;
+            continue;
+        }
+        const decoded = mb.mbtowc(str[i..]) catch null;
+        const cp = decoded orelse {
+            // Invalid or truncated sequence: one byte cell, as C stores it.
+            left -= 1;
+            var ch = line.blankCell();
+            ch.chars[0] = byte;
+            try waddchNosync(win, ch);
+            i += 1;
+            continue;
+        };
+        if (@as(usize, cp.len) > left) break;
+        left -= cp.len;
         var ch = line.blankCell();
-        ch.chars[0] = byte; // SetChar(ch, byte, A_NORMAL)
-        try waddchNosync(win, ch);
+        ch.chars[0] = @intCast(cp.value);
+        try waddchNosyncWidth(win, ch, strWidth);
+        i += cp.len;
     }
     synchook(win);
 }
