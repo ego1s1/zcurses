@@ -997,26 +997,39 @@ test "repeated script steps are sent back to back" {
 
 test "live ncurses binary under the pty harness with scenario S1" {
     const alloc = testing.allocator;
-    const cc = "/usr/bin/cc";
 
     var src_buf: [128]u8 = undefined;
     var bin_buf: [128]u8 = undefined;
-    var cmd_buf: [512]u8 = undefined;
-    const src_path = try tempPath(&src_buf, "demo_s1.c");
+    var cmd_buf: [1024]u8 = undefined;
+    const src_path = try tempPath(&src_buf, "demo_s1.zig");
     const bin_path = try tempPath(&bin_buf, "demo_s1");
     defer _ = libc.unlink(src_path);
     defer _ = libc.unlink(bin_path);
 
-    try writeFile(src_path, @embedFile("fixtures/demo_s1.c"));
+    try writeFile(src_path, @embedFile("fixtures/demo_s1.zig"));
 
-    // Prefer plain `-lncursesw`, then the Homebrew ncurses prefix.
+    // Prefer the Homebrew ncurses static archive (no rpath needed), then the
+    // Homebrew dynamic library with a zig-native -rpath, then the system
+    // ncurses (-lncurses via the SDK .tbd).
     var built = false;
-    const cmd1 = try bufPrintZ(&cmd_buf, "{s} -o {s} {s} -lncursesw 2>/dev/null", .{ cc, bin_path, src_path });
-    if (libc.system(cmd1) == 0) {
-        built = true;
-    } else {
-        const cmd2 = try bufPrintZ(&cmd_buf, "{s} -I/opt/homebrew/opt/ncurses/include -o {s} {s} -L/opt/homebrew/opt/ncurses/lib -lncursesw -Wl,-rpath,/opt/homebrew/opt/ncurses/lib 2>/dev/null", .{ cc, bin_path, src_path });
-        if (libc.system(cmd2) == 0) built = true;
+    const suffixes = [_][]const u8{
+        " /opt/homebrew/opt/ncurses/lib/libncursesw.a 2>/dev/null",
+        " -L/opt/homebrew/opt/ncurses/lib -lncursesw -rpath /opt/homebrew/opt/ncurses/lib 2>/dev/null",
+        " -lncurses 2>/dev/null",
+    };
+    for (suffixes) |suffix| {
+        var off: usize = 0;
+        const pieces = [_][]const u8{ "zig build-exe -femit-bin=", bin_path, " ", src_path, suffix };
+        for (pieces) |piece| {
+            @memcpy(cmd_buf[off .. off + piece.len], piece);
+            off += piece.len;
+        }
+        cmd_buf[off] = 0;
+        const cmd: [:0]u8 = cmd_buf[0..off :0];
+        if (libc.system(cmd) == 0) {
+            built = true;
+            break;
+        }
     }
     if (!built) return error.SkipZigTest;
 

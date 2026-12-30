@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Differential pty tests: same probe C program against zcurses and,
+"""Differential pty tests: same Zig probe program against zcurses and,
 when available, system ncurses. Assertions are on observable behaviour
 (screen escapes a terminal would show, exit codes), never byte equality.
 
 Usage (repo root):  python3 test/differential/run_differential.py
-Builds zcurses into zig-out/, compiles the probe against both libraries,
-drives each through a pty with chunked key writes, and reports PASS/FAIL
-per scenario. Exit status is non-zero if any scenario fails.
+Builds zcurses into zig-out/, compiles the probes against both libraries
+(statically, so no rpath is needed), drives each through a pty with
+chunked key writes, and reports PASS/FAIL per scenario. Exit status is
+non-zero if any scenario fails.
 """
 import os, pty, re, select, struct, subprocess, sys, termios, time, fcntl
 
@@ -20,20 +21,21 @@ def run(cmd, **kw):
         print("FAIL build:", " ".join(cmd)); print(r.stdout[-2000:], r.stderr[-2000:]); sys.exit(2)
     return r
 
+def sys_ncurses_prefix():
+    r = subprocess.run(["brew", "--prefix", "ncurses"], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else "/opt/homebrew/opt/ncurses"
+
+def compile_probe(src, lib_a, out):
+    run(["zig", "build-exe", f"{ROOT}/test/differential/{src}", "-lc",
+         lib_a, f"-femit-bin={out}"], cwd=ROOT)
+
 def build():
     run(["zig", "build", "--prefix", "zig-out", "-Doptimize=ReleaseSafe"], cwd=ROOT)
-    run(["cc", "-std=c11", "-Wall", "-Wextra", "-O2",
-         f"-I{ROOT}/zig-out/include", f"{ROOT}/test/differential/probe.c",
-         f"-L{ROOT}/zig-out/lib", "-lncursesw",
-         f"-Wl,-rpath,{ROOT}/zig-out/lib", "-o", f"{TMP}/probe_zcurses"])
+    compile_probe("probe.zig", f"{ROOT}/zig-out/lib/libncursesw.a", f"{TMP}/probe_zcurses")
     bins = [("zcurses", f"{TMP}/probe_zcurses")]
-    sys_nc = subprocess.run(["brew", "--prefix", "ncurses"], capture_output=True, text=True)
-    prefix = sys_nc.stdout.strip() if sys_nc.returncode == 0 else "/opt/homebrew/opt/ncurses"
-    if os.path.exists(f"{prefix}/lib/libncursesw.dylib"):
-        run(["cc", "-std=c11", "-Wall", "-Wextra", "-O2",
-             f"-I{prefix}/include", f"{ROOT}/test/differential/probe.c",
-             f"-L{prefix}/lib", "-lncursesw",
-             f"-Wl,-rpath,{prefix}/lib", "-o", f"{TMP}/probe_system"])
+    prefix = sys_ncurses_prefix()
+    if os.path.exists(f"{prefix}/lib/libncursesw.a"):
+        compile_probe("probe.zig", f"{prefix}/lib/libncursesw.a", f"{TMP}/probe_system")
         bins.append(("system", f"{TMP}/probe_system"))
     else:
         print("note: system ncurses not found; running zcurses arm only")
@@ -140,17 +142,11 @@ def scenario(binary_label, binary, term):
 
 def build_checks():
     out = {}
-    run(["cc", "-std=c11", "-Wall", "-Wextra", "-O2",
-         f"-I{ROOT}/zig-out/include", f"{ROOT}/test/differential/probe_checks.c",
-         f"-L{ROOT}/zig-out/lib", "-lncursesw",
-         f"-Wl,-rpath,{ROOT}/zig-out/lib", "-o", f"{TMP}/checks_zcurses"])
+    compile_probe("probe_checks.zig", f"{ROOT}/zig-out/lib/libncursesw.a", f"{TMP}/checks_zcurses")
     out["zcurses"] = f"{TMP}/checks_zcurses"
-    prefix = subprocess.run(["brew", "--prefix", "ncurses"], capture_output=True, text=True).stdout.strip()
-    if os.path.exists(f"{prefix}/lib/libncursesw.dylib"):
-        run(["cc", "-std=c11", "-Wall", "-Wextra", "-O2",
-             f"-I{prefix}/include", f"{ROOT}/test/differential/probe_checks.c",
-             f"-L{prefix}/lib", "-lncursesw",
-             f"-Wl,-rpath,{prefix}/lib", "-o", f"{TMP}/checks_system"])
+    prefix = sys_ncurses_prefix()
+    if os.path.exists(f"{prefix}/lib/libncursesw.a"):
+        compile_probe("probe_checks.zig", f"{prefix}/lib/libncursesw.a", f"{TMP}/checks_system")
         out["system"] = f"{TMP}/checks_system"
     return out
 

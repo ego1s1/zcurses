@@ -181,14 +181,20 @@ gap; it is recorded as a runtime exit because the program ran.
 
 None.
 
-## Smoke controls (`tools/smoke`)
+## Smoke controls (historical, `tools/smoke` removed)
 
-All 19 programs compile and link against the staged libraries (DEFAULT
-profile). Inputs: `input.c` gets the `xterm` up-arrow sequence (`1b5b41`),
-`wide.c` gets UTF-8 for U+6F22 (`e6bca2`), `smoke.c` gets `q`; the rest get no
-input. Exit statuses: color=0, extcolor=0, form=0, form2=0, input=0, lifecycle=0, menu=0, menu2=0, misc=0, misc2=0, panel=0, ripoff=0, slk=0, smoke=1, terminfoqc=0, termstate=0, wide=0, wideins=0, windows=0.
+The manual C smoke programs that used to live here were removed when
+the tree went C-free outside the public headers: they were superseded
+by the unit suite (`zig build test`) and the differential pty suite
+(`test/differential/`, now Zig probes against both libraries). The
+last recorded run before removal (DEFAULT profile) was:
 
-18 exit 0. The one non-zero exit is `smoke.c`: it asserts that
+All 19 programs compile and link against the staged libraries. Inputs:
+`input.c` got the `xterm` up-arrow sequence (`1b5b41`), `wide.c` got
+UTF-8 for U+6F22 (`e6bca2`), `smoke.c` got `q`; the rest got no input.
+Exit statuses: color=0, extcolor=0, form=0, form2=0, input=0, lifecycle=0, menu=0, menu2=0, misc=0, misc2=0, panel=0, ripoff=0, slk=0, smoke=1, terminfoqc=0, termstate=0, wide=0, wideins=0, windows=0.
+
+18 exit 0. The one non-zero exit was `smoke.c`: it asserted that
 every call reaches a stub, which was true when it was written; libncursesw now
 exports 432 implemented symbols and 0 stubs, so 18 of its 20 checks "fail" by
 construction:
@@ -197,7 +203,7 @@ construction:
 stub smoke: 20 checks, 18 failures
 ```
 
-This is a stale control, not a library regression.
+This was a stale control, not a library regression.
 
 ## Non-fatal environment notes
 
